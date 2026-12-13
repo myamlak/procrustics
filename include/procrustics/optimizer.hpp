@@ -97,6 +97,9 @@ enum class FailureReason : std::uint8_t {
   kSurfaceFailed,
   /// The surface did not produce the gradient the optimiser asked for.
   kUnsupportedRequest,
+  /// The start point cannot support the requested search: a transition-state
+  /// search needs a negative curvature to follow, and this start has none.
+  kInvalidStart,
 };
 
 /// One row per point the optimiser evaluated and stepped from.
@@ -170,7 +173,10 @@ struct OptimizationResult {
   double energy = 0.0;
   /// Every step the optimiser took, accepted and rejected, in order.
   std::vector<OptimizationStep> trajectory;
-  /// The number of Surface::Evaluate calls, the counted cost.
+  /// The counted cost: every Surface::Evaluate call on the caller's surface.
+  /// A transition-state search that differentiates its own start Hessian
+  /// calls the surface far more often than it steps, and those inner
+  /// gradient evaluations are part of the count.
   std::size_t surfaceCalls = 0;
 };
 

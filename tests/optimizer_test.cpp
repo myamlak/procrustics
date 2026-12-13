@@ -98,6 +98,28 @@ class SignFlippedSurface final : public Surface {
   Surface& inner_;
 };
 
+/// A Surface whose Hessian answers are never converged. The numbers are the
+/// inner surface's; the flag says its own contract forbids using them.
+class UnconvergedHessianSurface final : public Surface {
+ public:
+  explicit UnconvergedHessianSurface(Surface& inner) : inner_(inner) {}
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    const Status status = inner_.Evaluate(coordinates, request, point, message);
+    if (status == Status::kOk && HasRequest(request, Request::kHessian)) {
+      point.converged = false;
+      ++hessianAnswers;
+    }
+    return status;
+  }
+
+  std::size_t hessianAnswers = 0;
+
+ private:
+  Surface& inner_;
+};
+
 /// A Surface that reports its evaluations as not converged.
 class NeverConvergedSurface final : public Surface {
  public:
@@ -488,12 +510,57 @@ TEST(Optimizer, FindsTheQuadraticSaddleWithoutACallerHessian) {
   ASSERT_EQ(result.status, Status::kOk) << result.message;
   EXPECT_NEAR(result.energy, 0.0, 1e-6);
   EXPECT_EQ(result.trajectory.front().hessianSource, HessianSource::kFiniteDifference);
+  // The counted cost is what the surface actually served, the wrapper's
+  // inner gradient evaluations included.
+  EXPECT_EQ(result.surfaceCalls, surface.calls);
+}
+
+TEST(Optimizer, FindsTheQuadraticSaddleInCartesian) {
+  // The same surface stepped in Cartesian coordinates: the rigid motions are
+  // projected out of the model Hessian, so the start check and the final gate
+  // see the one internal imaginary mode and nothing else.
+  const testing::QuadraticSaddleSurface saddle(0.2, 0.4, 2.0);
+  ModelAdapter surface(saddle, 9);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = Displaced(saddle.ReferenceGeometry(), 0.03);
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kCartesian;
+  options.target = Target::kTransitionState;
+  options.initialHessian = StartHessian(surface, start);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_NEAR(result.energy, 0.0, 1e-8);
+  EXPECT_EQ(result.trajectory.back().negativeEigenvalues, 1U);
+  RecordProperty("quadratic_saddle_cartesian_steps",
+                 std::to_string(result.trajectory.size() - 1));
+}
+
+TEST(Optimizer, RefusesToTrustANonConvergedFinalHessian) {
+  // The final gate's own evaluation reports converged false; its numbers must
+  // not be used, so the gate falls back to differentiating the gradients.
+  const testing::QuadraticSaddleSurface saddle(0.2, 0.4, 2.0);
+  ModelAdapter inner(saddle, 9);
+  UnconvergedHessianSurface surface(inner);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = Displaced(saddle.ReferenceGeometry(), 0.03);
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.target = Target::kTransitionState;
+  options.initialHessian = StartHessian(inner, start);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_EQ(surface.hessianAnswers, 1U);
 }
 
 TEST(Optimizer, FindsTheTwoWellBondsSaddle) {
   // A two-well surface in bond coordinates: a quartic double well along the
   // antisymmetric combination and a harmonic symmetric one. The saddle at
   // q1 = q2 = 2 sits between the minima at q1 - q2 = +-sqrt(alpha/beta).
+  //
+  // The raw Müller-Brown exponentials are not used: the reference prototype's
+  // own path divides by zero on them, so this gate row substitutes a surface
+  // of the same character (a saddle between two wells) with exact
+  // derivatives.
   constexpr double kAlpha = 0.2;
   constexpr double kBeta = 1.0;
   constexpr double kSymmetric = 0.4;
@@ -539,7 +606,8 @@ TEST(Optimizer, RefusesASaddleStartWithoutNegativeCurvature) {
   options.target = Target::kTransitionState;
   options.initialHessian = StartHessian(surface, start);
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
-  EXPECT_EQ(result.status, Status::kUnsupported);
+  EXPECT_EQ(result.status, Status::kInvalidArgument);
+  EXPECT_EQ(result.reason, FailureReason::kInvalidStart);
   EXPECT_FALSE(result.message.empty());
 }
 

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -335,12 +336,20 @@ struct HessianEigen {
 };
 
 /// Eigen-decomposition of a step-basis Hessian, with its negative count.
+///
+/// An eigenvalue counts as negative only below -1e-8 times the largest
+/// magnitude, so a rounding-level zero mode (a rigid motion, a flat internal
+/// direction) is never mistaken for curvature.
 HessianEigen Decompose(const std::vector<double>& hessian, std::size_t n) {
   HessianEigen out;
   std::vector<double> matrix = hessian;
   internal::SymmetricEigen(matrix, n, out.values, out.vectors);
+  double largest = 1.0;
   for (double value : out.values) {
-    if (value < 0.0) {
+    largest = std::max(largest, std::abs(value));
+  }
+  for (double value : out.values) {
+    if (value < -1e-8 * largest) {
       ++out.negative;
     }
   }
@@ -351,6 +360,10 @@ HessianEigen Decompose(const std::vector<double>& hessian, std::size_t n) {
 /// followed mode is maximised with lambda_p = (b + sqrt(b^2 + 4 F^2)) / 2,
 /// the remaining block is minimised with its own RFO shift, and the step is
 /// scaled to the trust radius when it exceeds it.
+///
+/// The scaling follows the reference prototype: the whole step is scaled
+/// radially, without the RFO eigenvector's own normalisation factor, which is
+/// deferred.
 RfoStep SaddleStep(const HessianEigen& eigen, const std::vector<double>& gradient,
                    std::size_t n, double radius, std::size_t followed) {
   RfoStep out;
@@ -668,11 +681,22 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   }
   Surface& effective = finiteDifference ? static_cast<Surface&>(*finiteDifference) : surface;
 
+  // One call on the effective surface, with its true cost: a single
+  // evaluation, or, behind the difference wrapper, the inner gradient
+  // evaluations the wrapper spends building a Hessian.
+  auto callEffective = [&](std::span<const double> at, Request request, SurfacePoint& into,
+                           std::string& message) {
+    const std::size_t before = finiteDifference ? finiteDifference->InnerGradientCalls() : 0;
+    const Status called = effective.Evaluate(at, request, into, message);
+    result.surfaceCalls +=
+        finiteDifference ? finiteDifference->InnerGradientCalls() - before : std::size_t{1};
+    return called;
+  };
+
   auto evaluate = [&](std::span<const double> at, SurfacePoint& into) {
     into = SurfacePoint{};
     text.clear();
-    ++result.surfaceCalls;
-    return effective.Evaluate(at, Request::kEnergy | Request::kGradient, into, text);
+    return callEffective(at, Request::kEnergy | Request::kGradient, into, text);
   };
 
   SurfacePoint point;
@@ -725,8 +749,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   if (saddle && options.initialHessian.empty()) {
     SurfacePoint hessianPoint;
     std::string hessianMessage;
-    ++result.surfaceCalls;
-    const Status hessianStatus = effective.Evaluate(
+    const Status hessianStatus = callEffective(
         coordinates, Request::kEnergy | Request::kHessian, hessianPoint, hessianMessage);
     if (hessianStatus != Status::kOk || !HasRequest(hessianPoint.fulfilled, Request::kHessian) ||
         hessianPoint.hessian.size() != dimension * dimension) {
@@ -783,7 +806,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     }
     return hd;
   };
-  const auto cartesianStepHessian = [&]() {
+  const auto projectCartesian = [&](const std::vector<double>& input) {
     const RigidProjector projector(coordinates);
     std::vector<double> p(dimension * dimension, 0.0);
     for (std::size_t j = 0; j < dimension; ++j) {
@@ -799,7 +822,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       for (std::size_t j = 0; j < dimension; ++j) {
         double sum = 0.0;
         for (std::size_t k = 0; k < dimension; ++k) {
-          sum += p[i * dimension + k] * hessian[k * dimension + j];
+          sum += p[i * dimension + k] * input[k * dimension + j];
         }
         ph[i * dimension + j] = sum;
       }
@@ -817,6 +840,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     }
     return hd;
   };
+  const auto cartesianStepHessian = [&]() { return projectCartesian(hessian); };
   std::vector<double> followedMode;  // the followed eigenvector, step basis's primitive space
   const auto chooseFollowedMode = [&](const HessianEigen& eigen, const InternalMetric* metric) {
     std::size_t best = 0;
@@ -865,11 +889,11 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       const InternalMetric startMetric = internals.Metric(coordinates);
       startEigen = Decompose(buildDelocalisedHessian(startMetric), startMetric.activeCount);
     } else {
-      startEigen = Decompose(hessian, dimension);
+      startEigen = Decompose(projectCartesian(hessian), dimension);
     }
     if (startEigen.negative == 0) {
-      result.status = Status::kUnsupported;
-      result.reason = FailureReason::kUnsupportedRequest;
+      result.status = Status::kInvalidArgument;
+      result.reason = FailureReason::kInvalidStart;
       result.message = "the start Hessian has no negative eigenvalue to follow";
       result.coordinates = coordinates;
       return result;
@@ -933,18 +957,22 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         // steps; only a recomputed one settles it.
         SurfacePoint finalPoint;
         std::string finalMessage;
-        ++result.surfaceCalls;
-        Status finalStatus = effective.Evaluate(
-            coordinates, Request::kEnergy | Request::kHessian, finalPoint, finalMessage);
+        Status finalStatus =
+            callEffective(coordinates, Request::kEnergy | Request::kHessian, finalPoint,
+                          finalMessage);
         std::vector<double> finalHessian;
-        if (finalStatus == Status::kOk && HasRequest(finalPoint.fulfilled, Request::kHessian) &&
+        if (finalStatus == Status::kOk && finalPoint.converged &&
+            HasRequest(finalPoint.fulfilled, Request::kHessian) &&
             finalPoint.hessian.size() == dimension * dimension) {
           finalHessian = std::move(finalPoint.hessian);
         } else {
+          // A non-converged evaluation carries numbers that must not be used;
+          // a central difference of the gradients is then the only resort.
           FiniteDifferenceSurface local(surface);
-          ++result.surfaceCalls;
           finalStatus = local.Evaluate(coordinates, Request::kHessian, finalPoint, finalMessage);
-          if (finalStatus == Status::kOk && HasRequest(finalPoint.fulfilled, Request::kHessian) &&
+          result.surfaceCalls += local.InnerGradientCalls();
+          if (finalStatus == Status::kOk && finalPoint.converged &&
+              HasRequest(finalPoint.fulfilled, Request::kHessian) &&
               finalPoint.hessian.size() == dimension * dimension) {
             finalHessian = std::move(finalPoint.hessian);
           }
@@ -982,7 +1010,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
           }
           negatives = Decompose(hd, active).negative;
         } else {
-          negatives = Decompose(finalHessian, dimension).negative;
+          negatives = Decompose(projectCartesian(finalHessian), dimension).negative;
         }
         if (negatives != 1) {
           result.status = Status::kNotConverged;
