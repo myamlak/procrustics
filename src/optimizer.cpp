@@ -710,14 +710,10 @@ bool AllFinite(std::span<const double> values) {
                      [](double value) { return std::isfinite(value); });
 }
 
-/// The exact internal Hessian of a caller-supplied Cartesian Hessian at a
-/// generally non-stationary geometry.
-///
-/// Each delocalised direction is displaced by the minimum-norm Cartesian step
-/// B^T G^- U[:, k] h; the internal gradient at the displaced points follows
-/// from the caller's Hessian (g_x +- H dx), and central differences of it,
-/// projected back on U, give the internal Hessian. Paid once per call: two
-/// metric evaluations per active direction.
+/// The internal Hessian of a caller-supplied Cartesian Hessian, transformed
+/// with the K term: H_q = G^- B (H_x - K) B^T G^- with K = sum_r g_r d2q_r,
+/// the internal gradient contracted with every primitive's Cartesian second
+/// derivative. The result is checked symmetric at 1e-10 relative.
 Status InternalHessianFromCartesian(const InternalCoordinates& internals,
                                     std::span<const double> coordinates,
                                     std::span<const double> cartesianGradient,
@@ -730,84 +726,73 @@ Status InternalHessianFromCartesian(const InternalCoordinates& internals,
   }
   const std::size_t n = internals.PrimitiveCount();
   const std::size_t dimension = coordinates.size();
-  const std::size_t active = metric.activeCount;
-  constexpr double kStep = 1e-5;
-  std::vector<double> delocalisedHessian(active * active, 0.0);
-  const auto internalGradientAt = [&](std::span<const double> at) {
-    std::vector<double> shifted(dimension, 0.0);
-    for (std::size_t i = 0; i < dimension; ++i) {
-      double sum = cartesianGradient[i];
-      for (std::size_t j = 0; j < dimension; ++j) {
-        sum += cartesianHessian[i * dimension + j] * (at[j] - coordinates[j]);
-      }
-      shifted[i] = sum;
+  const std::vector<double> internalGradient =
+      internals.ToInternalGradient(metric, cartesianGradient);
+  // K = sum_r g_r d2q_r.
+  std::vector<double> k(dimension * dimension, 0.0);
+  for (std::size_t r = 0; r < n; ++r) {
+    if (internalGradient[r] == 0.0) {
+      continue;
     }
-    InternalMetric shiftedMetric;
-    metricStatus = internals.Metric(at, shiftedMetric, message);
-    if (metricStatus != Status::kOk) {
-      return std::vector<double>{};
+    const std::vector<double> second = internals.SecondDerivative(r, coordinates);
+    for (std::size_t i = 0; i < dimension * dimension; ++i) {
+      k[i] += internalGradient[r] * second[i];
     }
-    return internals.ToInternalGradient(shiftedMetric, shifted);
-  };
-  std::vector<double> forward(coordinates.begin(), coordinates.end());
-  std::vector<double> backward(coordinates.begin(), coordinates.end());
-  for (std::size_t k = 0; k < active; ++k) {
-    std::vector<double> weights(n, 0.0);
+  }
+  // M = B (H_x - K) B^T, then H_q = G^- M G^-.
+  std::vector<double> difference(dimension * dimension, 0.0);
+  for (std::size_t i = 0; i < dimension * dimension; ++i) {
+    difference[i] = cartesianHessian[i] - k[i];
+  }
+  std::vector<double> c(dimension * n, 0.0);
+  for (std::size_t i = 0; i < dimension; ++i) {
     for (std::size_t r = 0; r < n; ++r) {
       double sum = 0.0;
-      for (std::size_t s = 0; s < n; ++s) {
-        sum += metric.generalisedInverse[r * n + s] * metric.delocalised[s * active + k];
+      for (std::size_t j = 0; j < dimension; ++j) {
+        sum += difference[i * dimension + j] * metric.wilsonB[r * dimension + j];
       }
-      weights[r] = sum;
+      c[i * n + r] = sum;
     }
-    for (std::size_t i = 0; i < dimension; ++i) {
-      double displacement = 0.0;
-      for (std::size_t r = 0; r < n; ++r) {
-        displacement += metric.wilsonB[r * dimension + i] * weights[r] * kStep;
-      }
-      forward[i] = coordinates[i] + displacement;
-      backward[i] = coordinates[i] - displacement;
-    }
-    const std::vector<double> plus = internalGradientAt(forward);
-    if (metricStatus != Status::kOk) {
-      return metricStatus;
-    }
-    const std::vector<double> minus = internalGradientAt(backward);
-    if (metricStatus != Status::kOk) {
-      return metricStatus;
-    }
-    for (std::size_t l = 0; l < active; ++l) {
+  }
+  std::vector<double> m(n * n, 0.0);
+  for (std::size_t r = 0; r < n; ++r) {
+    for (std::size_t s = 0; s < n; ++s) {
       double sum = 0.0;
-      for (std::size_t r = 0; r < n; ++r) {
-        sum += metric.delocalised[r * active + l] * (plus[r] - minus[r]) / (2.0 * kStep);
+      for (std::size_t i = 0; i < dimension; ++i) {
+        sum += metric.wilsonB[r * dimension + i] * c[i * n + s];
       }
-      delocalisedHessian[l * active + k] = sum;
+      m[r * n + s] = sum;
     }
   }
-  for (std::size_t a = 0; a < active; ++a) {
-    for (std::size_t b = a + 1; b < active; ++b) {
-      const double average =
-          0.5 * (delocalisedHessian[a * active + b] + delocalisedHessian[b * active + a]);
-      delocalisedHessian[a * active + b] = average;
-      delocalisedHessian[b * active + a] = average;
-    }
-  }
-  std::vector<double> transformed(n * n, 0.0);
+  std::vector<double> hq(n * n, 0.0);
   for (std::size_t a = 0; a < n; ++a) {
     for (std::size_t b = 0; b < n; ++b) {
       double sum = 0.0;
-      for (std::size_t p = 0; p < active; ++p) {
-        for (std::size_t q = 0; q < active; ++q) {
-          sum += metric.delocalised[a * active + p] * delocalisedHessian[p * active + q] *
-                 metric.delocalised[b * active + q];
+      for (std::size_t p = 0; p < n; ++p) {
+        for (std::size_t q = 0; q < n; ++q) {
+          sum += metric.generalisedInverse[a * n + p] * m[p * n + q] *
+                 metric.generalisedInverse[q * n + b];
         }
       }
-      transformed[a * n + b] = sum;
+      hq[a * n + b] = sum;
     }
   }
-  out = std::move(transformed);
+  double largest = 0.0;
+  double asymmetry = 0.0;
+  for (std::size_t a = 0; a < n; ++a) {
+    for (std::size_t b = 0; b < n; ++b) {
+      largest = std::max(largest, std::abs(hq[a * n + b]));
+      asymmetry = std::max(asymmetry, std::abs(hq[a * n + b] - hq[b * n + a]));
+    }
+  }
+  if (asymmetry > 1e-10 * std::max(largest, 1.0)) {
+    message = "the transformed initial Hessian is not symmetric";
+    return Status::kInvalidArgument;
+  }
+  out = std::move(hq);
   return Status::kOk;
 }
+
 
 }  // namespace
 
