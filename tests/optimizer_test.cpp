@@ -120,6 +120,26 @@ class UnconvergedHessianSurface final : public Surface {
   Surface& inner_;
 };
 
+/// A Surface whose energy is not finite: numbers the optimiser must refuse
+/// rather than use.
+class NonFiniteSurface final : public Surface {
+ public:
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    point = SurfacePoint{};
+    message.clear();
+    if (request == Request::kNone) {
+      message = "the empty request asks for nothing";
+      return Status::kInvalidArgument;
+    }
+    point.energy = std::nan("");
+    point.gradient.assign(coordinates.size(), 0.0);
+    point.converged = true;
+    point.fulfilled = Request::kEnergy | Request::kGradient;
+    return Status::kOk;
+  }
+};
+
 /// A Surface that reports its evaluations as not converged.
 class NeverConvergedSurface final : public Surface {
  public:
@@ -452,6 +472,15 @@ TEST(Optimizer, AStartThatDidNotConvergeIsASurfaceFailure) {
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
   EXPECT_EQ(result.status, Status::kSurfaceFailed);
   EXPECT_EQ(result.reason, FailureReason::kSurfaceNotConverged);
+}
+
+TEST(Optimizer, RefusesANonFiniteSurfacePoint) {
+  NonFiniteSurface surface;
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = ThreeAtomGeometry(1.0, 0.9);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, OptimizerOptions{});
+  EXPECT_EQ(result.status, Status::kSurfaceFailed);
+  EXPECT_FALSE(result.message.empty());
 }
 
 TEST(Optimizer, AnUnconvergedTrialIsRejectedAndRetried) {

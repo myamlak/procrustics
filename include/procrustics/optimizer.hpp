@@ -100,6 +100,10 @@ enum class FailureReason : std::uint8_t {
   /// The start point cannot support the requested search: a transition-state
   /// search needs a negative curvature to follow, and this start has none.
   kInvalidStart,
+  /// A step's eigen-decomposition did not converge on finite inputs: the QL
+  /// iteration spent its budget, which finite data cannot do without an
+  /// overflow, so this is the library's own numerical failure.
+  kEigenFailure,
 };
 
 /// One row per point the optimiser evaluated and stepped from.

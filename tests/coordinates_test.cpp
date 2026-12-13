@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <numbers>
 #include <random>
 #include <sstream>
@@ -128,11 +129,31 @@ TEST(Coordinates, ActionIsRefusedForAnUnknownElement) {
   EXPECT_FALSE(message.empty());
 }
 
+/// The metric of a fixture's geometry. The fixtures are finite, so a refusal
+/// is a test failure.
+InternalMetric MetricOf(const InternalCoordinates& coordinates,
+                        std::span<const double> geometry) {
+  InternalMetric metric;
+  std::string message;
+  EXPECT_EQ(coordinates.Metric(geometry, metric, message), Status::kOk) << message;
+  return metric;
+}
+
+TEST(Coordinates, AFiniteRequirementOnTheGeometry) {
+  const InternalCoordinates coordinates = Build(Fixtures().front());
+  std::vector<double> bad = Fixtures().front().coordinates;
+  bad[1] = std::numeric_limits<double>::quiet_NaN();
+  InternalMetric metric;
+  std::string message;
+  EXPECT_EQ(coordinates.Metric(bad, metric, message), Status::kInvalidArgument);
+  EXPECT_FALSE(message.empty());
+}
+
 TEST(Coordinates, WilsonBMatchesFiniteDifferences) {
   constexpr double kStep = 1e-6;
   for (const Fixture& fixture : Fixtures()) {
     const InternalCoordinates coordinates = Build(fixture);
-    const InternalMetric metric = coordinates.Metric(fixture.coordinates);
+    const InternalMetric metric = MetricOf(coordinates, fixture.coordinates);
     const std::size_t dimension = fixture.coordinates.size();
     const std::size_t primitiveCount = coordinates.PrimitiveCount();
     ASSERT_EQ(metric.wilsonB.size(), primitiveCount * dimension) << fixture.name;
@@ -193,7 +214,12 @@ TEST(Coordinates, BackTransformationReachesTheTarget) {
         value *= 0.1 / norm;
       }
       BackTransformReport report;
-      const std::vector<double> end = coordinates.BackTransform(fixture.coordinates, step, report);
+      std::vector<double> end;
+      std::string backMessage;
+      ASSERT_EQ(
+          coordinates.BackTransform(fixture.coordinates, step, report, end, backMessage),
+          Status::kOk)
+          << backMessage;
       worstResidual = std::max(worstResidual, report.projectedResidual);
       EXPECT_FALSE(report.fellBackToFirstOrder) << fixture.name << " trial " << trial;
       EXPECT_LE(report.projectedResidual, 1e-10)
@@ -217,7 +243,7 @@ TEST(Coordinates, InternalGradientRecoversARowSpaceGradient) {
     const InternalCoordinates coordinates = Build(fixture);
     const std::size_t dimension = fixture.coordinates.size();
     const std::size_t primitiveCount = coordinates.PrimitiveCount();
-    const InternalMetric metric = coordinates.Metric(fixture.coordinates);
+    const InternalMetric metric = MetricOf(coordinates, fixture.coordinates);
 
     // G = B B^T.
     std::vector<double> g(primitiveCount * primitiveCount, 0.0);
@@ -264,7 +290,7 @@ TEST(Coordinates, DelocalisedBasisIsOrthonormalAndSpansTheMetric) {
     const InternalCoordinates coordinates = Build(fixture);
     const std::size_t dimension = fixture.coordinates.size();
     const std::size_t primitiveCount = coordinates.PrimitiveCount();
-    const InternalMetric metric = coordinates.Metric(fixture.coordinates);
+    const InternalMetric metric = MetricOf(coordinates, fixture.coordinates);
     const std::size_t active = metric.activeCount;
     ASSERT_EQ(metric.delocalised.size(), primitiveCount * active) << fixture.name;
 

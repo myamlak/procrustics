@@ -460,10 +460,17 @@ std::vector<double> InternalCoordinates::Difference(std::span<const double> to,
   return difference;
 }
 
-InternalMetric InternalCoordinates::Metric(std::span<const double> coordinates) const {
-  InternalMetric metric;
+Status InternalCoordinates::Metric(std::span<const double> coordinates, InternalMetric& metric,
+                                   std::string& message) const {
+  metric = InternalMetric{};
+  for (double value : coordinates) {
+    if (!std::isfinite(value)) {
+      message = "the geometry is not finite";
+      return Status::kInvalidArgument;
+    }
+  }
   if (primitives_.empty()) {
-    return metric;
+    return Status::kOk;
   }
   const std::size_t n = primitives_.size();
   metric.wilsonB = WilsonB(primitives_, coordinates);
@@ -481,7 +488,10 @@ InternalMetric InternalCoordinates::Metric(std::span<const double> coordinates) 
   }
   std::vector<double> eigenvalues;
   std::vector<double> eigenvectors;
-  internal::SymmetricEigen(g, n, eigenvalues, eigenvectors);
+  if (!internal::SymmetricEigen(g, n, eigenvalues, eigenvectors)) {
+    message = "the metric's eigen-decomposition did not converge";
+    return Status::kNotConverged;
+  }
   double largest = 0.0;
   for (double eigenvalue : eigenvalues) {
     largest = std::max(largest, std::abs(eigenvalue));
@@ -507,7 +517,7 @@ InternalMetric InternalCoordinates::Metric(std::span<const double> coordinates) 
     }
     ++column;
   }
-  return metric;
+  return Status::kOk;
 }
 
 std::vector<double> InternalCoordinates::ToInternalGradient(
@@ -536,15 +546,30 @@ std::vector<double> InternalCoordinates::ToInternalGradient(
   return internalGradient;
 }
 
-std::vector<double> InternalCoordinates::BackTransform(std::span<const double> coordinates,
-                                                       std::span<const double> internalStep,
-                                                       BackTransformReport& report) const {
+Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
+                                          std::span<const double> internalStep,
+                                          BackTransformReport& report, std::vector<double>& out,
+                                          std::string& message) const {
   const std::size_t n = primitives_.size();
   const std::size_t dimension = coordinates.size();
   report = BackTransformReport{};
+  out.clear();
+  for (double value : coordinates) {
+    if (!std::isfinite(value)) {
+      message = "the geometry is not finite";
+      return Status::kInvalidArgument;
+    }
+  }
+  for (double value : internalStep) {
+    if (!std::isfinite(value)) {
+      message = "the internal step is not finite";
+      return Status::kInvalidArgument;
+    }
+  }
   std::vector<double> current(coordinates.begin(), coordinates.end());
   if (n == 0) {
-    return current;
+    out = std::move(current);
+    return Status::kOk;
   }
   const std::vector<double> start = Values(coordinates);
   std::vector<double> target = start;
@@ -557,7 +582,11 @@ std::vector<double> InternalCoordinates::BackTransform(std::span<const double> c
   std::vector<double> bestPoint;
   std::size_t bestIteration = 0;
   for (std::size_t iteration = 0; iteration < kMaxBackTransformIterations; ++iteration) {
-    const InternalMetric metric = Metric(current);
+    InternalMetric metric;
+    const Status metricStatus = Metric(current, metric, message);
+    if (metricStatus != Status::kOk) {
+      return metricStatus;
+    }
     const std::vector<double> residual = Difference(target, Values(current));
     // G^- r, then B^T of it, then B of that: the reachable part of a residual
     // that a redundant set cannot drive to zero.
@@ -604,7 +633,8 @@ std::vector<double> InternalCoordinates::BackTransform(std::span<const double> c
       report.projectedResidual = projectedNorm;
       report.rawResidual = rawNorm;
       report.fellBackToFirstOrder = false;
-      return current;
+      out = std::move(current);
+      return Status::kOk;
     }
     for (std::size_t d = 0; d < dimension; ++d) {
       current[d] += displacement[d];
@@ -621,11 +651,13 @@ std::vector<double> InternalCoordinates::BackTransform(std::span<const double> c
   if (bestResidual < kFallbackResidualCeiling) {
     report.iterations = bestIteration;
     report.fellBackToFirstOrder = false;
-    return bestPoint;
+    out = std::move(bestPoint);
+    return Status::kOk;
   }
   report.iterations = kMaxBackTransformIterations;
   report.fellBackToFirstOrder = true;
-  return firstOrder;
+  out = std::move(firstOrder);
+  return Status::kOk;
 }
 
 }  // namespace procrustics
