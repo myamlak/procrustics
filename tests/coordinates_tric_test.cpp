@@ -167,5 +167,48 @@ TEST(TricCoordinates, TheRotationMatchesTheOracleTables) {
   }
 }
 
+TEST(TricCoordinates, TheRotationSecondDerivativeMatchesTheOracleTables) {
+  // T3: the analytic second derivative of the rotation component against the
+  // geomeTRIC-generated tables, at 1e-9.
+  for (const testing::RotationOracleFragment& fragment : testing::RotationOracles()) {
+    const std::size_t n = fragment.atoms;
+    const std::size_t dimension = 3 * n;
+    std::vector<int> atomicNumbers(n, 6);
+    std::vector<std::array<std::uint32_t, 2>> bonds;
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+      bonds.push_back({static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(i + 1)});
+    }
+    CoordinateOptions options;
+    options.tric = true;
+    options.bonds = bonds;
+    InternalCoordinates internals;
+    std::string message;
+    ASSERT_EQ(InternalCoordinates::Create(atomicNumbers, fragment.y, options, internals, message),
+              Status::kOk)
+        << message;
+    std::array<std::size_t, 3> rotationRows{};
+    std::array<double, 3> weight{};
+    for (std::size_t r = 0; r < internals.PrimitiveCount(); ++r) {
+      const Primitive& primitive = internals.Primitives()[r];
+      if (primitive.kind == PrimitiveKind::kRotation) {
+        rotationRows[primitive.atoms[0]] = r;
+        weight[primitive.atoms[0]] = primitive.weight;
+      }
+    }
+    for (std::size_t component = 0; component < 3; ++component) {
+      const std::vector<double> second = internals.SecondDerivative(rotationRows[component],
+                                                                    fragment.x);
+      for (std::size_t p = 0; p < dimension; ++p) {
+        for (std::size_t r = 0; r < dimension; ++r) {
+          const double ours = second[p * dimension + r] / weight[component];
+          const double reference = fragment.second[(p * dimension + r) * 3 + component];
+          EXPECT_NEAR(ours, reference, 1e-9)
+              << "fragment " << n << " component " << component << " pair " << p << "," << r;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace procrustics

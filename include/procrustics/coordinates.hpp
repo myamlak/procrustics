@@ -175,6 +175,20 @@ class InternalCoordinates {
   /// \returns The atom list.
   std::span<const std::size_t> RigidAtoms(std::size_t primitive) const noexcept;
 
+  /// A primitive's analytic second Cartesian derivatives at a geometry: the
+  /// 3N x 3N matrix of d2q_r / dx_ia dx_jb, row-major over the caller's
+  /// atom-major order.
+  ///
+  /// Only the rotation and linear-axis kinds are carried so far; every other
+  /// kind returns zero, and the K term of the initial-Hessian transform is
+  /// not switched on before the remaining kinds land and the Richardson
+  /// gate covers them.
+  /// \param primitive The primitive index.
+  /// \param coordinates 3N Cartesian coordinates in Bohr.
+  /// \returns The 3N x 3N matrix.
+  std::vector<double> SecondDerivative(std::size_t primitive,
+                                       std::span<const double> coordinates) const;
+
   /// The number of atoms.
   /// \returns The atom count the coordinates were built for.
   std::size_t AtomCount() const noexcept;

@@ -238,6 +238,162 @@ double RotationValueAndDerivative(const Primitive& primitive,
   return result;
 }
 
+/// The analytic second derivative of one rotation component with respect to
+/// every pair of Cartesian coordinates (n*3 x n*3, row-major, scaled by the
+/// primitive's weight).
+///
+/// The correlation R is linear in the coordinates, so d2F = 0; everything is
+/// the second-order perturbation of the 4x4 Coutsias eigenproblem, with the
+/// component's chain rule applied at the end. Near q0 = 1 the factor's second
+/// derivative is taken from its series (zero at the point).
+void RotationSecondDerivative(const Primitive& primitive, std::span<const std::size_t> atoms,
+                              std::span<const double> reference,
+                              std::span<const double> coordinates, std::vector<double>& out) {
+  const std::size_t n = atoms.size();
+  const std::size_t dimension = 3 * n;
+  out.assign(dimension * dimension, 0.0);
+  std::vector<double> x(dimension, 0.0);
+  std::vector<double> y(dimension, 0.0);
+  std::array<double, 3> cx{0.0, 0.0, 0.0};
+  std::array<double, 3> cy{0.0, 0.0, 0.0};
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t d = 0; d < 3; ++d) {
+      x[3 * i + d] = coordinates[3 * atoms[i] + d];
+      y[3 * i + d] = reference[3 * i + d];
+      cx[d] += x[3 * i + d] / static_cast<double>(n);
+      cy[d] += y[3 * i + d] / static_cast<double>(n);
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t d = 0; d < 3; ++d) {
+      x[3 * i + d] -= cx[d];
+      y[3 * i + d] -= cy[d];
+    }
+  }
+  std::array<double, 9> correlation{};
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t a = 0; a < 3; ++a) {
+      for (std::size_t b = 0; b < 3; ++b) {
+        correlation[a * 3 + b] += x[3 * i + a] * y[3 * i + b];
+      }
+    }
+  }
+  std::vector<double> values;
+  std::vector<double> vectors;
+  const std::array<double, 16> coutsias = CoutsiasMatrix(correlation);
+  std::vector<double> matrix(coutsias.begin(), coutsias.end());
+  if (!internal::SymmetricEigen(matrix, 4, values, vectors)) {
+    return;
+  }
+  std::array<double, 4> q{vectors[3], vectors[4 + 3], vectors[8 + 3], vectors[12 + 3]};
+  if (q[0] < 0.0) {
+    for (double& value : q) {
+      value = -value;
+    }
+  }
+  double factor = 0.0;
+  double factorDerivative = 0.0;
+  ExponentialFactor(q[0], factor, factorDerivative);
+  double factorSecond = 0.0;
+  {
+    const double near = q[0] - 1.0;
+    if (std::abs(near) >= 1e-8) {
+      const double sine = std::sqrt(1.0 - q[0] * q[0]);
+      const double angle = std::acos(q[0]);
+      factorSecond = -6.0 * q[0] / (sine * sine * sine * sine) +
+                     2.0 * angle / (sine * sine * sine) +
+                     6.0 * q[0] * q[0] * angle / (sine * sine * sine * sine * sine);
+    }
+  }
+  const double lambda0 = values[3];
+  const double weight = primitive.weight;
+  const std::size_t component = primitive.atoms[0];
+  // Per-perturbation data: g_p = dF(p), lambda_p, a_k(p) and dq(p). The
+  // target eigenvector is column 3 (the largest eigenvalue); the other three
+  // are columns 0..2.
+  const std::size_t perturbations = dimension;
+  std::vector<std::array<double, 16>> g(perturbations);
+  std::vector<double> lambdaFirst(perturbations, 0.0);
+  std::vector<std::array<double, 4>> aFirst;   // indices 1..3 = columns 0..2
+  std::vector<std::array<double, 4>> dq(perturbations);
+  aFirst.assign(perturbations, {0.0, 0.0, 0.0, 0.0});
+  for (std::size_t p = 0; p < perturbations; ++p) {
+    const std::size_t atom = p / 3;
+    const std::size_t direction = p % 3;
+    std::array<double, 9> dr{};
+    for (std::size_t b = 0; b < 3; ++b) {
+      dr[direction * 3 + b] = y[3 * atom + b];
+    }
+    g[p] = CoutsiasMatrix(dr);
+    double lambda = 0.0;
+    for (std::size_t r0 = 0; r0 < 4; ++r0) {
+      for (std::size_t c0 = 0; c0 < 4; ++c0) {
+        lambda += q[r0] * g[p][r0 * 4 + c0] * q[c0];
+      }
+    }
+    lambdaFirst[p] = lambda;
+    for (std::size_t k = 0; k < 3; ++k) {
+      double projection = 0.0;
+      for (std::size_t r0 = 0; r0 < 4; ++r0) {
+        for (std::size_t c0 = 0; c0 < 4; ++c0) {
+          projection += vectors[r0 * 4 + k] * g[p][r0 * 4 + c0] * q[c0];
+        }
+      }
+      aFirst[p][k + 1] = projection / (lambda0 - values[k]);
+      for (std::size_t r0 = 0; r0 < 4; ++r0) {
+        dq[p][r0] += vectors[r0 * 4 + k] * aFirst[p][k + 1];
+      }
+    }
+  }
+  std::vector<std::array<double, 4>> secondQ;  // b(0) = q^T d2q; b(k+1) = column k
+  secondQ.assign(perturbations * perturbations, {0.0, 0.0, 0.0, 0.0});
+  for (std::size_t p = 0; p < perturbations; ++p) {
+    for (std::size_t r0 = p; r0 < perturbations; ++r0) {
+      std::array<double, 4> b{0.0, 0.0, 0.0, 0.0};
+      for (std::size_t k = 0; k < 3; ++k) {
+        double gpdq = 0.0;
+        double grdq = 0.0;
+        for (std::size_t s = 0; s < 4; ++s) {
+          for (std::size_t c0 = 0; c0 < 4; ++c0) {
+            gpdq += vectors[s * 4 + k] * g[p][s * 4 + c0] * dq[r0][c0];
+            grdq += vectors[s * 4 + k] * g[r0][s * 4 + c0] * dq[p][c0];
+          }
+        }
+        b[k + 1] = (lambdaFirst[p] * aFirst[r0][k + 1] + lambdaFirst[r0] * aFirst[p][k + 1] -
+                    gpdq - grdq) /
+                   (values[k] - lambda0);
+      }
+      // The q component from normalisation: q.q = 1 gives q^T d2q = -sum a_k(p)a_k(r).
+      for (std::size_t k = 1; k < 4; ++k) {
+        b[0] -= aFirst[p][k] * aFirst[r0][k];
+      }
+      secondQ[p * perturbations + r0] = b;
+      secondQ[r0 * perturbations + p] = b;
+    }
+  }
+  for (std::size_t p = 0; p < perturbations; ++p) {
+    for (std::size_t r0 = 0; r0 < perturbations; ++r0) {
+      const std::array<double, 4>& b = secondQ[p * perturbations + r0];
+      // The second-order change of q in the standard basis: b0 q + sum b_k q_k.
+      std::array<double, 4> d2q{0.0, 0.0, 0.0, 0.0};
+      for (std::size_t c0 = 0; c0 < 4; ++c0) {
+        d2q[c0] = b[0] * q[c0];
+      }
+      for (std::size_t k = 0; k < 3; ++k) {
+        for (std::size_t c0 = 0; c0 < 4; ++c0) {
+          d2q[c0] += b[k + 1] * vectors[c0 * 4 + k];
+        }
+      }
+      const double value =
+          factorSecond * dq[p][0] * dq[r0][0] * q[1 + component] +
+          factorDerivative * (d2q[0] * q[1 + component] + dq[p][0] * dq[r0][1 + component] +
+                              dq[r0][0] * dq[p][1 + component]) +
+          factor * d2q[1 + component];
+      out[p * perturbations + r0] = weight * value;
+    }
+  }
+}
+
 double PrimitiveValue(const Primitive& primitive, std::span<const double> coordinates,
                       std::span<const std::size_t> rigidAtoms,
                       std::span<const double> rotationReference) {
@@ -776,6 +932,63 @@ std::size_t InternalCoordinates::PrimitiveCount() const noexcept { return primit
 
 std::span<const std::size_t> InternalCoordinates::RigidAtoms(std::size_t primitive) const noexcept {
   return rigidAtoms_[primitive];
+}
+
+std::vector<double> InternalCoordinates::SecondDerivative(std::size_t primitive,
+                                                         std::span<const double> coordinates) const {
+  const std::size_t dimension = coordinates.size();
+  std::vector<double> second(dimension * dimension, 0.0);
+  const Primitive& kind = primitives_[primitive];
+  if (kind.kind == PrimitiveKind::kRotation) {
+    std::vector<double> local;
+    RotationSecondDerivative(kind, rigidAtoms_[primitive], rotationReferences_[primitive],
+                             coordinates, local);
+    const auto& atoms = rigidAtoms_[primitive];
+    for (std::size_t p = 0; p < atoms.size(); ++p) {
+      for (std::size_t a = 0; a < 3; ++a) {
+        for (std::size_t q = 0; q < atoms.size(); ++q) {
+          for (std::size_t b = 0; b < 3; ++b) {
+            second[(3 * atoms[p] + a) * dimension + 3 * atoms[q] + b] =
+                local[(3 * p + a) * 3 * atoms.size() + 3 * q + b];
+          }
+        }
+      }
+    }
+    return second;
+  }
+  if (kind.kind == PrimitiveKind::kLinearRotation) {
+    // d2(e . u)/dr2 = -[(e.u)(I - u uT) + u wT + w uT]/r^2 with w = e - u(e.u),
+    // for r = x_first - x_second; the end atoms carry the signs.
+    const std::size_t first = kind.atoms[1];
+    const std::size_t secondAtom = kind.atoms[2];
+    const Vec3 e{{kind.reference[0], kind.reference[1], kind.reference[2]}};
+    const UnitVector axis = Unit(Displacement(coordinates, first, secondAtom));
+    const double projection = Dot(e, axis.direction);
+    const Vec3 w = Subtract(e, Scale(axis.direction, projection));
+    std::array<std::array<double, 3>, 3> m{};
+    for (std::size_t a = 0; a < 3; ++a) {
+      for (std::size_t b = 0; b < 3; ++b) {
+        const double identity = a == b ? 1.0 : 0.0;
+        m[a][b] = -kind.weight *
+                  (projection * (identity - axis.direction.value[a] * axis.direction.value[b]) +
+                   axis.direction.value[a] * w.value[b] + w.value[a] * axis.direction.value[b]) /
+                  (axis.length * axis.length);
+      }
+    }
+    const std::size_t ends[2] = {first, secondAtom};
+    for (std::size_t p = 0; p < 2; ++p) {
+      for (std::size_t q = 0; q < 2; ++q) {
+        const double sign = p == q ? 1.0 : -1.0;
+        for (std::size_t a = 0; a < 3; ++a) {
+          for (std::size_t b = 0; b < 3; ++b) {
+            second[(3 * ends[p] + a) * dimension + 3 * ends[q] + b] = sign * m[a][b];
+          }
+        }
+      }
+    }
+    return second;
+  }
+  return second;
 }
 
 void InternalCoordinates::RefreshReferences(std::span<const double> coordinates) {
