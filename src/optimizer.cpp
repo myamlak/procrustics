@@ -15,7 +15,7 @@
 
 namespace procrustics {
 
-OptimizationProfile DefaultProfile() noexcept {
+OptimizationProfile NormalProfile() noexcept {
   return OptimizationProfile{4.5e-4, 3.0e-4, 1.8e-3, 1.2e-3, 1e-6};
 }
 
@@ -393,6 +393,7 @@ bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
   std::string text;
   SurfacePoint pointPlus;
   SurfacePoint pointMinus;
+  ++surfaceCalls;
   if (surface.Evaluate(plus, Request::kEnergy, pointPlus, text) != Status::kOk) {
     return true;
   }
@@ -400,7 +401,6 @@ bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
   if (surface.Evaluate(minus, Request::kEnergy, pointMinus, text) != Status::kOk) {
     return true;
   }
-  ++surfaceCalls;
   const double finiteDifference = (pointPlus.energy - pointMinus.energy) / (2.0 * kStep);
   const double analytic = Dot(gradient, direction);
   const bool consistent =
@@ -513,10 +513,9 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       const auto internalGradientAt = [&](std::span<const double> at) {
         std::vector<double> shifted(dimension, 0.0);
         for (std::size_t i = 0; i < dimension; ++i) {
-          const double dx = at[i] - coordinates[i];
           double sum = point.gradient[i];
           for (std::size_t j = 0; j < dimension; ++j) {
-            sum += options.initialHessian[i * dimension + j] * dx;
+            sum += options.initialHessian[i * dimension + j] * (at[j] - coordinates[j]);
           }
           shifted[i] = sum;
         }
@@ -525,11 +524,20 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       std::vector<double> forward(coordinates.begin(), coordinates.end());
       std::vector<double> backward(coordinates.begin(), coordinates.end());
       for (std::size_t k = 0; k < active; ++k) {
+        // The minimum-norm Cartesian displacement for a unit delocalised
+        // step is B^T G^- U[:, k] h.
+        std::vector<double> weights(n, 0.0);
+        for (std::size_t r = 0; r < n; ++r) {
+          double sum = 0.0;
+          for (std::size_t s = 0; s < n; ++s) {
+            sum += metric.generalisedInverse[r * n + s] * metric.delocalised[s * active + k];
+          }
+          weights[r] = sum;
+        }
         for (std::size_t i = 0; i < dimension; ++i) {
           double displacement = 0.0;
           for (std::size_t r = 0; r < n; ++r) {
-            displacement +=
-                metric.wilsonB[r * dimension + i] * metric.delocalised[r * active + k] * kStep;
+            displacement += metric.wilsonB[r * dimension + i] * weights[r] * kStep;
           }
           forward[i] = coordinates[i] + displacement;
           backward[i] = coordinates[i] - displacement;
@@ -719,7 +727,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                         HasRequest(trialPoint.fulfilled, Request::kGradient) &&
                         trialPoint.gradient.size() == dimension;
 
-    if (trialStatus == Status::kUnsupported || trialStatus == Status::kInvalidArgument) {
+    if (trialStatus == Status::kUnsupported) {
       result.status = trialStatus;
       result.reason = FailureReason::kUnsupportedRequest;
       result.message = text;

@@ -284,12 +284,12 @@ double LargestForce(std::span<const double> gradient) {
 }
 
 TEST(Optimizer, ProfilesCarryTheDesignBars) {
-  const OptimizationProfile defaults = DefaultProfile();
-  EXPECT_DOUBLE_EQ(defaults.maxForce, 4.5e-4);
-  EXPECT_DOUBLE_EQ(defaults.rmsForce, 3.0e-4);
-  EXPECT_DOUBLE_EQ(defaults.maxStep, 1.8e-3);
-  EXPECT_DOUBLE_EQ(defaults.rmsStep, 1.2e-3);
-  EXPECT_DOUBLE_EQ(defaults.energyChange, 1e-6);
+  const OptimizationProfile normal = NormalProfile();
+  EXPECT_DOUBLE_EQ(normal.maxForce, 4.5e-4);
+  EXPECT_DOUBLE_EQ(normal.rmsForce, 3.0e-4);
+  EXPECT_DOUBLE_EQ(normal.maxStep, 1.8e-3);
+  EXPECT_DOUBLE_EQ(normal.rmsStep, 1.2e-3);
+  EXPECT_DOUBLE_EQ(normal.energyChange, 1e-6);
   const OptimizationProfile tight = TightProfile();
   EXPECT_DOUBLE_EQ(tight.maxForce, 1.5e-5);
   EXPECT_DOUBLE_EQ(tight.rmsForce, 1.0e-5);
@@ -339,6 +339,26 @@ TEST(Optimizer, MinimisesTheMorseTriatomic) {
   EXPECT_NEAR(result.energy, morse.MinimumEnergy(), 1e-8);
   RecordProperty("morse_steps", std::to_string(result.trajectory.size() - 1));
   RecordProperty("morse_surface_calls", std::to_string(result.surfaceCalls));
+}
+
+TEST(Optimizer, MinimisesTheMorseTriatomicFromAnAnalyticHessian) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter surface(morse, 9);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  std::vector<double> start = morse.ReferenceGeometry();
+  for (double& value : start) {
+    value *= 1.1;
+  }
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.initialHessian = StartHessian(surface, start);
+  ASSERT_EQ(options.initialHessian.size(), 81U);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  ASSERT_FALSE(result.trajectory.empty());
+  EXPECT_EQ(result.trajectory.front().hessianSource, HessianSource::kAnalytic);
+  EXPECT_NEAR(result.energy, morse.MinimumEnergy(), 1e-8);
+  RecordProperty("morse_analytic_steps", std::to_string(result.trajectory.size() - 1));
 }
 
 TEST(Optimizer, MinimisesTheLennardJonesClusters) {

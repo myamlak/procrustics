@@ -460,10 +460,6 @@ std::vector<double> InternalCoordinates::Difference(std::span<const double> to,
   return difference;
 }
 
-std::vector<double> InternalCoordinates::WilsonMatrix(std::span<const double> coordinates) const {
-  return WilsonB(primitives_, coordinates);
-}
-
 InternalMetric InternalCoordinates::Metric(std::span<const double> coordinates) const {
   InternalMetric metric;
   if (primitives_.empty()) {

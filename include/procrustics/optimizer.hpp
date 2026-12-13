@@ -42,6 +42,11 @@ enum class Target : std::uint8_t {
 ///
 /// Forces are measured on the rigid-body-projected Cartesian gradient, steps
 /// on the Cartesian step, so the same bars judge every coordinate system.
+/// Forces are measured on the rigid-body-projected Cartesian gradient, steps
+/// on the Cartesian step, so the same bars judge every coordinate system.
+/// A point whose largest force is a hundred times below its bar ends the run
+/// even when the step and energy tests have not passed, so a converged
+/// optimisation does not take an extra step because the last one was large.
 /// \ingroup procrustics-optimizer
 struct OptimizationProfile {
   /// Largest component of the projected Cartesian gradient, Eh/Bohr.
@@ -56,14 +61,17 @@ struct OptimizationProfile {
   double energyChange = 0.0;
 };
 
-/// The default profile: Gaussian's `Tight` bars.
-/// \returns The profile a plain optimisation uses when none is chosen.
+/// The normal profile: Gaussian's `Tight` bars. The middle of the three
+/// profiles the consumer offers (loose, normal, tight); not the library's
+/// default, which is the tight profile.
+/// \returns The normal profile.
 /// \ingroup procrustics-optimizer
-OptimizationProfile DefaultProfile() noexcept;
+OptimizationProfile NormalProfile() noexcept;
 
-/// The tight profile: Gaussian's `VeryTight` bars. The library's default,
-/// because an optimisation is nearly always followed by a frequency run and
-/// the harmonic projection needs a stationary point.
+/// The tight profile: Gaussian's `VeryTight` bars. The library's default
+/// (OptimizerOptions::profile), because an optimisation is nearly always
+/// followed by a frequency run and the harmonic projection needs a
+/// stationary point.
 /// \returns The tight profile.
 /// \ingroup procrustics-optimizer
 OptimizationProfile TightProfile() noexcept;
@@ -90,11 +98,14 @@ enum class FailureReason : std::uint8_t {
   kUnsupportedRequest,
 };
 
-/// One row of an optimisation's history.
+/// One row per point the optimiser evaluated and stepped from.
 ///
-/// Every accepted and rejected point is recorded; the norms are those of the
-/// convergence test, and the back-transformation fields say how the step was
-/// realised in Cartesian coordinates.
+/// A row carries the point's energy and convergence measurements and the step
+/// taken from it. A rejected attempt has no row of its own: the rejection is
+/// marked on the row it started from (rejected true), with the trial's
+/// predicted and actual energy changes, and the retry continues from that same
+/// point at a smaller trust radius. The back-transformation fields say how the
+/// step was realised in Cartesian coordinates.
 /// \ingroup procrustics-optimizer
 struct OptimizationStep {
   /// Energy at the point, Hartree.
@@ -109,11 +120,15 @@ struct OptimizationStep {
   double rmsStep = 0.0;
   /// The trust radius at the point, in the step coordinate's norm.
   double trustRadius = 0.0;
-  /// The energy change the model predicted for the last step, Hartree.
+  /// The energy change the model predicted for the step taken from this
+  /// point, Hartree.
   double predictedChange = 0.0;
-  /// The energy change the last step produced, Hartree.
+  /// The energy change the step taken from this point produced, Hartree; on a
+  /// rejected attempt, the trial's change.
   double actualChange = 0.0;
-  /// Whether the step that reached this point was rejected and retaken.
+  /// Whether the step taken from this point was rejected and retaken at a
+  /// smaller trust radius; predictedChange and actualChange then describe the
+  /// rejected trial.
   bool rejected = false;
   /// Whether the Hessian update was skipped (the curvature pair failed the
   /// positivity test).
