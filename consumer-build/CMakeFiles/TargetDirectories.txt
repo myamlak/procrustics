@@ -1,0 +1,3 @@
+C:/Users/myaml/dev/procrustics/consumer-build/CMakeFiles/procrustics-consumer.dir
+C:/Users/myaml/dev/procrustics/consumer-build/CMakeFiles/edit_cache.dir
+C:/Users/myaml/dev/procrustics/consumer-build/CMakeFiles/rebuild_cache.dir
