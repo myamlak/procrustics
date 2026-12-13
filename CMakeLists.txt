@@ -101,6 +101,8 @@ if (PROCRUSTICS_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
 
     add_executable(procrustics-tests
+        tests/model_surfaces.cpp
+        tests/model_surfaces_test.cpp
         tests/surface_test.cpp)
     target_include_directories(procrustics-tests PRIVATE tests)
     target_link_libraries(procrustics-tests PRIVATE procrustics gtest gtest_main)
