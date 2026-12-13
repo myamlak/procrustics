@@ -6,6 +6,8 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <random>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -207,6 +209,123 @@ TEST(TricCoordinates, TheRotationSecondDerivativeMatchesTheOracleTables) {
         }
       }
     }
+  }
+}
+
+/// The five TRIC fixtures the round-trip and back-transformation rows use,
+/// plus two fragments that exercise the one-atom and the linear-fragment
+/// construction.
+struct Geometry {
+  std::string name;
+  std::vector<int> atomicNumbers;
+  std::vector<double> coordinates;
+};
+
+std::vector<Geometry> Geometries() {
+  std::vector<Geometry> geometries;
+  geometries.push_back({"water", {8, 1, 1},
+                        Bohr({0.0, 0.0, 0.13, 0.0, 0.80, -0.50, 0.0, -0.72, -0.45})});
+  {
+    std::vector<double> coordinates;
+    for (int k = 0; k < 6; ++k) {
+      const double angle = 3.14159265358979323846 / 3.0 * static_cast<double>(k);
+      coordinates.insert(coordinates.end(),
+                         {1.42 * std::cos(angle), 1.42 * std::sin(angle), 0.0});
+    }
+    for (int k = 0; k < 6; ++k) {
+      const double angle = 3.14159265358979323846 / 3.0 * static_cast<double>(k);
+      coordinates.insert(coordinates.end(),
+                         {2.50 * std::cos(angle), 2.50 * std::sin(angle), 0.0});
+    }
+    coordinates[2] += 0.05;
+    coordinates[18] += 0.04;
+    std::vector<int> atomicNumbers(6, 6);
+    atomicNumbers.insert(atomicNumbers.end(), 6, 1);
+    std::vector<double> bohr;
+    for (double value : coordinates) {
+      bohr.push_back(value * kAngstromToBohr);
+    }
+    geometries.push_back({"benzene", atomicNumbers, bohr});
+  }
+  geometries.push_back({"hcn", {1, 6, 7},
+                        Bohr({0.0, 0.05, -1.07, 0.0, 0.0, 0.0, 0.0, 0.0, 1.16})});
+  geometries.push_back({"h2o2", {8, 8, 1, 1},
+                        Bohr({0.0, 0.0, 0.0, 0.0, 0.0, 1.45, 0.95, 0.0, -0.3, -0.95, 0.0017,
+                              1.75})});
+  geometries.push_back({"water dimer", {8, 1, 1, 8, 1, 1},
+                        Bohr({-1.45, 0.0, 0.10, -0.50, 0.0, -0.05, -1.80, 0.0, -0.80, 1.50,
+                              0.0, 0.0, 1.85, 0.76, 0.48, 1.85, -0.76, 0.48})});
+  geometries.push_back({"h2 + water", {1, 1, 8, 1, 1},
+                        Bohr({0.0, 0.0, 0.0, 0.74, 0.0, 0.0, 4.0, 0.0, 0.0, 4.96, 0.0, 0.0, 3.75,
+                              0.76, 0.0})});
+  geometries.push_back({"ar + water", {18, 8, 1, 1},
+                        Bohr({0.0, 0.0, 0.0, 3.5, 0.0, 0.0, 4.46, 0.0, 0.0, 3.25, 0.76, 0.0})});
+  return geometries;
+}
+
+TEST(TricCoordinates, TheBackTransformationReachesTheTarget) {
+  // C4/T6: 20 random 0.1-norm steps per system. The rotation reference is
+  // reset to the step's start geometry first, as the optimiser does.
+  std::mt19937 generator(20261213U);
+  std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+  for (const Geometry& geometry : Geometries()) {
+    const InternalCoordinates internals = BuildTric(geometry.atomicNumbers, geometry.coordinates);
+    const std::size_t n = internals.PrimitiveCount();
+    for (int trial = 0; trial < 20; ++trial) {
+      std::vector<double> step(n, 0.0);
+      double norm = 0.0;
+      for (double& value : step) {
+        value = uniform(generator);
+        norm += value * value;
+      }
+      norm = std::sqrt(norm);
+      for (double& value : step) {
+        value *= 0.1 / norm;
+      }
+      InternalCoordinates refreshed = internals;
+      refreshed.RefreshReferences(geometry.coordinates);
+      BackTransformReport report;
+      std::vector<double> end;
+      std::string message;
+      ASSERT_EQ(refreshed.BackTransform(geometry.coordinates, step, report, end, message),
+                Status::kOk)
+          << geometry.name << ": " << message;
+      EXPECT_FALSE(report.fellBackToFirstOrder) << geometry.name << " trial " << trial;
+      EXPECT_LE(report.projectedResidual, 1e-10)
+          << geometry.name << " trial " << trial << " residual " << report.projectedResidual;
+    }
+  }
+}
+
+TEST(TricCoordinates, TheRoundTripIsExactToRounding) {
+  // C1/T5: from x plus 1e-3 noise, the step that returns to q(x) lands on x
+  // to the rotation coordinate's roundoff; both evaluations share one
+  // reference, so the comparison is within one step.
+  std::mt19937 generator(424242U);
+  std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+  for (const Geometry& geometry : Geometries()) {
+    InternalCoordinates internals = BuildTric(geometry.atomicNumbers, geometry.coordinates);
+    internals.RefreshReferences(geometry.coordinates);
+    std::vector<double> noisy = geometry.coordinates;
+    for (double& value : noisy) {
+      value += 1e-3 * uniform(generator);
+    }
+    const std::vector<double> target = internals.Values(geometry.coordinates);
+    const std::vector<double> start = internals.Values(noisy);
+    std::vector<double> step(target.size(), 0.0);
+    for (std::size_t r = 0; r < target.size(); ++r) {
+      step[r] = target[r] - start[r];
+    }
+    BackTransformReport report;
+    std::vector<double> end;
+    std::string message;
+    ASSERT_EQ(internals.BackTransform(noisy, step, report, end, message), Status::kOk)
+        << geometry.name << ": " << message;
+    double worst = 0.0;
+    for (std::size_t i = 0; i < end.size(); ++i) {
+      worst = std::max(worst, std::abs(end[i] - geometry.coordinates[i]));
+    }
+    EXPECT_LE(worst, 1e-12) << geometry.name << " round-trip error " << worst;
   }
 }
 

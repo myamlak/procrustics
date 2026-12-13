@@ -934,6 +934,32 @@ std::span<const std::size_t> InternalCoordinates::RigidAtoms(std::size_t primiti
   return rigidAtoms_[primitive];
 }
 
+bool InternalCoordinates::NeedsRebuild(std::span<const double> coordinates) const {
+  constexpr double kLowerDegrees = 174.0;
+  constexpr double kUpperDegrees = 176.0;
+  const double lower = kLowerDegrees * std::numbers::pi / 180.0;
+  const double upper = kUpperDegrees * std::numbers::pi / 180.0;
+  for (const Primitive& primitive : primitives_) {
+    const auto& atoms = primitive.atoms;
+    if (primitive.kind == PrimitiveKind::kAngle) {
+      const double angle = Angle(AtomPosition(coordinates, atoms[0]),
+                                 AtomPosition(coordinates, atoms[1]),
+                                 AtomPosition(coordinates, atoms[2]));
+      if (angle > upper) {
+        return true;
+      }
+    } else if (primitive.kind == PrimitiveKind::kLinearBendX) {
+      const double angle = Angle(AtomPosition(coordinates, atoms[0]),
+                                 AtomPosition(coordinates, atoms[1]),
+                                 AtomPosition(coordinates, atoms[2]));
+      if (angle < lower) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 std::vector<double> InternalCoordinates::SecondDerivative(std::size_t primitive,
                                                          std::span<const double> coordinates) const {
   const std::size_t dimension = coordinates.size();

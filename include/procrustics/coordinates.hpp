@@ -175,6 +175,14 @@ class InternalCoordinates {
   /// \returns The atom list.
   std::span<const std::size_t> RigidAtoms(std::size_t primitive) const noexcept;
 
+  /// Whether the set's linear classification no longer describes the
+  /// geometry: an angle that was linear at build has dropped below 174
+  /// degrees, or one that was bent has risen above 176. The caller rebuilds
+  /// the set (and its Hessian) when this fires.
+  /// \param coordinates 3N Cartesian coordinates in Bohr.
+  /// \returns Whether a rebuild is due.
+  bool NeedsRebuild(std::span<const double> coordinates) const;
+
   /// A primitive's analytic second Cartesian derivatives at a geometry: the
   /// 3N x 3N matrix of d2q_r / dx_ia dx_jb, row-major over the caller's
   /// atom-major order.

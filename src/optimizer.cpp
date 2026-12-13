@@ -822,6 +822,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     return result;
   }
   const bool saddle = options.target == Target::kTransitionState;
+  const bool tric = options.coordinates == Coordinates::kTric;
   const Criteria criteria =
       options.profile == Profile::kCustom ? options.custom : CriteriaFor(options.profile);
   if (options.profile == Profile::kCustom && !(options.custom.maxForce > 0.0 &&
@@ -831,11 +832,6 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     result.reason = Reason::kInvalidInput;
     result.status = StatusOf(result.reason);
     result.message = "a custom profile needs positive force and step bars";
-    return result;
-  }
-  if (options.coordinates == Coordinates::kTric) {
-    result.status = Status::kUnsupported;
-    result.message = "translation-rotation internal coordinates are not served yet";
     return result;
   }
   if (options.coordinates == Coordinates::kCartesianLbfgs) {
@@ -914,13 +910,17 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     return result;
   }
 
-  const bool internal = options.coordinates == Coordinates::kRedundantInternal;
+  const bool internal =
+      options.coordinates == Coordinates::kRedundantInternal || tric;
   const bool projectRigid = options.invariance == Invariance::kRigidBody;
   InternalCoordinates internals;
   if (internal) {
     std::string creationMessage;
+    CoordinateOptions coordinateOptions;
+    coordinateOptions.tric = tric;
     const Status created =
-        InternalCoordinates::Create(atomicNumbers, coordinates, internals, creationMessage);
+        InternalCoordinates::Create(atomicNumbers, coordinates, coordinateOptions, internals,
+                                    creationMessage);
     if (created != Status::kOk) {
       result.reason = Reason::kInvalidInput;
       result.status = StatusOf(result.reason);
@@ -1146,6 +1146,11 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   std::size_t consecutiveRejections = 0;
 
   for (std::size_t iteration = 0; iteration <= options.maxIterations; ++iteration) {
+    if (tric) {
+      // The rotation the reference is reset at the start of every step: the
+      // coordinate stays near identity, where the exponential map is smooth.
+      internals.RefreshReferences(coordinates);
+    }
     std::vector<double> projectedGradient(gradient.begin(), gradient.end());
     if (projectRigid) {
       const RigidProjector projector(coordinates);
@@ -1635,6 +1640,21 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     energy = trialPoint.energy;
     gradient = trialPoint.gradient;
     fingerprint = trialPoint.fingerprint;
+    if (internal && internals.NeedsRebuild(coordinates)) {
+      // The linear classification crossed its band: rebuild the set, and with
+      // it the Hessian, whose coordinates no longer exist.
+      std::string rebuildMessage;
+      CoordinateOptions coordinateOptions;
+      coordinateOptions.tric = tric;
+      if (InternalCoordinates::Create(atomicNumbers, coordinates, coordinateOptions, internals,
+                                      rebuildMessage) == Status::kOk) {
+        hessian = options.modelHessian == ModelHessianKind::kUnit
+                      ? UnitModelHessian(internals)
+                      : ModelHessian(internals, atomicNumbers, coordinates);
+        source = HessianSource::kModel;
+        ++result.notes.coordinateRebuilds;
+      }
+    }
   }
 
   result.status = Status::kNotConverged;

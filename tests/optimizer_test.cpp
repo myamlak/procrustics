@@ -606,15 +606,21 @@ TEST(Optimizer, AnUnconvergedTrialIsRejectedAndRetried) {
   EXPECT_GE(result.notes.rejectedSteps, 3U);
 }
 
-TEST(Optimizer, RefusesTricCoordinates) {
+TEST(Optimizer, MinimisesInTricCoordinates) {
+  // TRIC is the default; the row runs it explicitly too, from a displaced
+  // start, and requires the same minimum as the other coordinate systems.
   const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
   ModelAdapter surface(morse, 9);
   const std::vector<int> atomicNumbers = {8, 1, 1};
-  const std::vector<double> start = morse.ReferenceGeometry();
+  std::vector<double> start = morse.ReferenceGeometry();
+  for (double& value : start) {
+    value *= 1.1;
+  }
   OptimizerOptions options;
   options.coordinates = Coordinates::kTric;
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
-  EXPECT_EQ(result.status, Status::kUnsupported);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_NEAR(result.energy, morse.MinimumEnergy(), 1e-8);
 }
 
 TEST(Optimizer, FindsTheQuadraticSaddle) {
