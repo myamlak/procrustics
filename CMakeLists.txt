@@ -110,6 +110,7 @@ if (PROCRUSTICS_BUILD_TESTS)
         tests/model_surfaces.cpp
         tests/model_surfaces_test.cpp
         tests/optimizer_test.cpp
+        tests/rotation_tables.cpp
         tests/surface_test.cpp
         tests/symmetric_eigen_test.cpp)
     target_include_directories(procrustics-tests PRIVATE tests ${CMAKE_CURRENT_SOURCE_DIR}/src)
