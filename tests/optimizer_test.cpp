@@ -98,6 +98,28 @@ class SignFlippedSurface final : public Surface {
   Surface& inner_;
 };
 
+/// A Surface whose Hessian answers are never converged. The numbers are the
+/// inner surface's; the flag says its own contract forbids using them.
+class UnconvergedHessianSurface final : public Surface {
+ public:
+  explicit UnconvergedHessianSurface(Surface& inner) : inner_(inner) {}
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    const Status status = inner_.Evaluate(coordinates, request, point, message);
+    if (status == Status::kOk && HasRequest(request, Request::kHessian)) {
+      point.converged = false;
+      ++hessianAnswers;
+    }
+    return status;
+  }
+
+  std::size_t hessianAnswers = 0;
+
+ private:
+  Surface& inner_;
+};
+
 /// A Surface that reports its evaluations as not converged.
 class NeverConvergedSurface final : public Surface {
  public:
@@ -275,6 +297,15 @@ std::vector<double> StartHessian(Surface& surface, std::span<const double> start
   return point.hessian;
 }
 
+/// A deterministic displacement of a point, for saddle starts.
+std::vector<double> Displaced(std::span<const double> x, double amount) {
+  std::vector<double> result(x.begin(), x.end());
+  for (std::size_t i = 0; i < result.size(); ++i) {
+    result[i] += (i % 2 == 0 ? amount : -0.5 * amount);
+  }
+  return result;
+}
+
 double LargestForce(std::span<const double> gradient) {
   double largest = 0.0;
   for (double value : gradient) {
@@ -439,23 +470,145 @@ TEST(Optimizer, AnUnconvergedTrialIsRejectedAndRetried) {
   EXPECT_GE(surface.calls, 4U);  // the start plus three retries
 }
 
-TEST(Optimizer, RefusesTheUnservedModes) {
+TEST(Optimizer, RefusesTricCoordinates) {
   const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
   ModelAdapter surface(morse, 9);
   const std::vector<int> atomicNumbers = {8, 1, 1};
   const std::vector<double> start = morse.ReferenceGeometry();
-  {
-    OptimizerOptions options;
-    options.target = Target::kTransitionState;
-    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
-    EXPECT_EQ(result.status, Status::kUnsupported);
-  }
-  {
-    OptimizerOptions options;
-    options.coordinates = CoordinateSystem::kTric;
-    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
-    EXPECT_EQ(result.status, Status::kUnsupported);
-  }
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kTric;
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  EXPECT_EQ(result.status, Status::kUnsupported);
+}
+
+TEST(Optimizer, FindsTheQuadraticSaddle) {
+  const testing::QuadraticSaddleSurface saddle(0.2, 0.4, 2.0);
+  ModelAdapter surface(saddle, 9);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = Displaced(saddle.ReferenceGeometry(), 0.03);
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.target = Target::kTransitionState;
+  options.initialHessian = StartHessian(surface, start);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_NEAR(result.energy, 0.0, 1e-8);
+  EXPECT_EQ(result.trajectory.back().negativeEigenvalues, 1U);
+  RecordProperty("quadratic_saddle_steps", std::to_string(result.trajectory.size() - 1));
+}
+
+TEST(Optimizer, FindsTheQuadraticSaddleWithoutACallerHessian) {
+  const testing::QuadraticSaddleSurface saddle(0.2, 0.4, 2.0);
+  ModelAdapter surface(saddle, 9);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = Displaced(saddle.ReferenceGeometry(), 0.03);
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.target = Target::kTransitionState;
+  // No initial Hessian: the search differentiates one from the gradients.
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_NEAR(result.energy, 0.0, 1e-6);
+  EXPECT_EQ(result.trajectory.front().hessianSource, HessianSource::kFiniteDifference);
+  // The counted cost is what the surface actually served, the wrapper's
+  // inner gradient evaluations included.
+  EXPECT_EQ(result.surfaceCalls, surface.calls);
+}
+
+TEST(Optimizer, FindsTheQuadraticSaddleInCartesian) {
+  // The same surface stepped in Cartesian coordinates: the rigid motions are
+  // projected out of the model Hessian, so the start check and the final gate
+  // see the one internal imaginary mode and nothing else.
+  const testing::QuadraticSaddleSurface saddle(0.2, 0.4, 2.0);
+  ModelAdapter surface(saddle, 9);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = Displaced(saddle.ReferenceGeometry(), 0.03);
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kCartesian;
+  options.target = Target::kTransitionState;
+  options.initialHessian = StartHessian(surface, start);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_NEAR(result.energy, 0.0, 1e-8);
+  EXPECT_EQ(result.trajectory.back().negativeEigenvalues, 1U);
+  RecordProperty("quadratic_saddle_cartesian_steps",
+                 std::to_string(result.trajectory.size() - 1));
+}
+
+TEST(Optimizer, RefusesToTrustANonConvergedFinalHessian) {
+  // The final gate's own evaluation reports converged false; its numbers must
+  // not be used, so the gate falls back to differentiating the gradients.
+  const testing::QuadraticSaddleSurface saddle(0.2, 0.4, 2.0);
+  ModelAdapter inner(saddle, 9);
+  UnconvergedHessianSurface surface(inner);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = Displaced(saddle.ReferenceGeometry(), 0.03);
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.target = Target::kTransitionState;
+  options.initialHessian = StartHessian(inner, start);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_EQ(surface.hessianAnswers, 1U);
+}
+
+TEST(Optimizer, FindsTheTwoWellBondsSaddle) {
+  // A two-well surface in bond coordinates: a quartic double well along the
+  // antisymmetric combination and a harmonic symmetric one. The saddle at
+  // q1 = q2 = 2 sits between the minima at q1 - q2 = +-sqrt(alpha/beta).
+  //
+  // The raw Müller-Brown exponentials are not used: the reference prototype's
+  // own path divides by zero on them, so this gate row substitutes a surface
+  // of the same character (a saddle between two wells) with exact
+  // derivatives.
+  constexpr double kAlpha = 0.2;
+  constexpr double kBeta = 1.0;
+  constexpr double kSymmetric = 0.4;
+  constexpr double kReference = 2.0;
+  const auto energy = [&](double q0, double q1) {
+    const double antisymmetric = q0 - q1;
+    const double symmetric = q0 + q1 - 2.0 * kReference;
+    return 0.25 * kBeta * std::pow(antisymmetric, 4) -
+           0.5 * kAlpha * antisymmetric * antisymmetric +
+           0.5 * kSymmetric * symmetric * symmetric;
+  };
+  const auto hessian = [&](double q0, double q1) {
+    const double antisymmetric = q0 - q1;
+    const double curvature = 3.0 * kBeta * antisymmetric * antisymmetric - kAlpha;
+    return std::array<double, 4>{curvature + kSymmetric, -curvature + kSymmetric,
+                                 -curvature + kSymmetric, curvature + kSymmetric};
+  };
+  BondFunctionSurface surface(energy, hessian);
+  const std::vector<int> atomicNumbers = {6, 6, 6};
+  const std::vector<double> start = ThreeAtomGeometry(1.95, 2.05);
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.target = Target::kTransitionState;
+  options.trustRadius = 0.2;
+  options.initialHessian = StartHessian(surface, start);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_NEAR(result.energy, 0.0, 1e-8);
+  EXPECT_EQ(result.trajectory.back().negativeEigenvalues, 1U);
+  const std::array<double, 2> bonds = Bonds(result.coordinates);
+  EXPECT_NEAR(bonds[0], kReference, 1e-6);
+  EXPECT_NEAR(bonds[1], kReference, 1e-6);
+  RecordProperty("two_well_saddle_steps", std::to_string(result.trajectory.size() - 1));
+}
+
+TEST(Optimizer, RefusesASaddleStartWithoutNegativeCurvature) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter surface(morse, 9);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = morse.ReferenceGeometry();
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.target = Target::kTransitionState;
+  options.initialHessian = StartHessian(surface, start);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  EXPECT_EQ(result.status, Status::kInvalidArgument);
+  EXPECT_EQ(result.reason, FailureReason::kInvalidStart);
+  EXPECT_FALSE(result.message.empty());
 }
 
 }  // namespace
