@@ -38,6 +38,15 @@ enum class PrimitiveKind : std::uint8_t {
   kLinearBendY,
   /// A dihedral angle, in radians, wrapped into (-pi, pi].
   kDihedral,
+  /// One Cartesian component of a one-atom fragment.
+  kCartesian,
+  /// One component of a fragment's centroid (a translation).
+  kTranslation,
+  /// One component of a fragment's rotation vector (the exponential map of the
+  /// best-fit quaternion, scaled by the fragment's RMS radius).
+  kRotation,
+  /// One of the two axis components of a linear fragment.
+  kLinearRotation,
 };
 
 /// One primitive internal coordinate.
@@ -47,11 +56,31 @@ struct Primitive {
   PrimitiveKind kind = PrimitiveKind::kBond;
   /// The atoms it involves; unused trailing entries are zero. A bond uses
   /// two, an angle and a linear bend three (i-j-k with j the centre), a
-  /// dihedral four.
+  /// dihedral four. A Cartesian component stores the component then the atom
+  /// in entries 0 and 1; a translation or rotation stores the component in
+  /// entry 0 (its fragment atoms live beside the primitive); a linear axis
+  /// coordinate stores the component then the two end atoms.
   std::array<std::size_t, 4> atoms{};
   /// For a linear bend, the fixed perpendicular direction e the component
-  /// projects onto; zero for every other kind.
+  /// projects onto; zero for every other kind. For a linear-fragment axis
+  /// coordinate, the fixed perpendicular the axis is projected on.
   std::array<double, 3> reference{};
+  /// The scale of a Cartesian, translation, rotation or axis coordinate:
+  /// 1 for the first two, the fragment's RMS radius for the last two, which
+  /// turns radians into Bohr. 1 for every valence kind.
+  double weight = 1.0;
+};
+
+/// What kind of primitive set to build, and the connectivity it uses.
+/// \ingroup procrustics-coordinates
+struct CoordinateOptions {
+  /// True for the translation-rotation internal coordinates: per-fragment
+  /// rigid-body coordinates on top of the valence primitives, and no
+  /// inter-fragment bonds.
+  bool tric = false;
+  /// An explicit bond list, as (atom, atom) pairs; empty means the
+  /// covalent-radius rule.
+  std::span<const std::array<std::uint32_t, 2>> bonds{};
 };
 
 /// What one back-transformation did.
@@ -116,6 +145,35 @@ class InternalCoordinates {
   /// element has no covalent radius in the library's table.
   static Status Create(std::span<const int> atomicNumbers, std::span<const double> coordinates,
                        InternalCoordinates& coordinatesOut, std::string& message);
+
+  /// Builds the primitive set with the given options: the redundant set, or
+  /// the translation-rotation set, and an explicit bond list when supplied.
+  ///
+  /// \param atomicNumbers One atomic number per atom, at least one.
+  /// \param coordinates 3N Cartesian coordinates in Bohr.
+  /// \param options The set to build and its connectivity.
+  /// \param coordinatesOut Receives the primitive set on success.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns As the four-argument overload. A TRIC set with a rotation
+  /// primitive stores the fragment's reference geometry, which
+  /// RefreshReferences moves to the current geometry.
+  static Status Create(std::span<const int> atomicNumbers, std::span<const double> coordinates,
+                       const CoordinateOptions& options, InternalCoordinates& coordinatesOut,
+                       std::string& message);
+
+  /// Moves every rotation primitive's reference geometry to the current one.
+  ///
+  /// The exponential map is smooth near identity, so the optimiser resets the
+  /// reference at the start of every step; the coordinate is then well defined
+  /// throughout the step that uses it.
+  /// \param coordinates 3N Cartesian coordinates in Bohr.
+  void RefreshReferences(std::span<const double> coordinates);
+
+  /// The fragment atoms of a rigid-body primitive (translation or rotation),
+  /// in caller order; empty for every other kind.
+  /// \param primitive The primitive index.
+  /// \returns The atom list.
+  std::span<const std::size_t> RigidAtoms(std::size_t primitive) const noexcept;
 
   /// The number of atoms.
   /// \returns The atom count the coordinates were built for.
@@ -182,6 +240,12 @@ class InternalCoordinates {
  private:
   std::vector<int> atomicNumbers_;
   std::vector<Primitive> primitives_;
+  /// Parallel to primitives_: the fragment atoms of a translation or rotation
+  /// primitive, empty otherwise.
+  std::vector<std::vector<std::size_t>> rigidAtoms_;
+  /// Parallel to primitives_: the reference geometry of a rotation primitive
+  /// (fragment atoms x 3, centred), empty otherwise.
+  std::vector<std::vector<double>> rotationReferences_;
 };
 
 }  // namespace procrustics

@@ -233,6 +233,10 @@ std::vector<double> UnitModelHessian(const InternalCoordinates& coordinates) {
       case PrimitiveKind::kInterFragmentBond:
       case PrimitiveKind::kLinearBendX:
       case PrimitiveKind::kLinearBendY:
+      case PrimitiveKind::kCartesian:
+      case PrimitiveKind::kTranslation:
+      case PrimitiveKind::kRotation:
+      case PrimitiveKind::kLinearRotation:
         bar = 0.05;
         break;
     }
@@ -279,6 +283,14 @@ std::vector<double> ModelHessian(const InternalCoordinates& coordinates,
                    LindhDamping(atomicNumbers[atoms[2]], atomicNumbers[atoms[3]],
                                 DistanceSquared(positions, atoms[2], atoms[3]));
         constant = std::max(constant, 5e-4);
+        break;
+      }
+      case PrimitiveKind::kCartesian:
+      case PrimitiveKind::kTranslation:
+      case PrimitiveKind::kRotation:
+      case PrimitiveKind::kLinearRotation: {
+        // The design's constant for the rigid-body coordinates.
+        constant = 0.05;
         break;
       }
     }
