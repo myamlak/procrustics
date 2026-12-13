@@ -15,7 +15,11 @@ namespace procrustics::internal {
 /// with the p/w accumulation) and the iteration is the implicit QL with the
 /// Wilkinson shift of the same section. Repeated eigenvalues - which the
 /// metric of a symmetric molecule has - are the case the QL iteration is
-/// gated on.
+/// gated on. Each eigenvalue is accurate to the roundoff of the matrix's
+/// largest magnitude, which is the precision the library's use of the metric
+/// (a pseudo-inverse cut relative to the largest eigenvalue) asks for; an
+/// individually tiny eigenvalue carries an absolute error at that level rather
+/// than a relative one.
 ///
 /// \param matrix The symmetric matrix, n x n, row-major. Overwritten.
 /// \param n The order of the matrix.

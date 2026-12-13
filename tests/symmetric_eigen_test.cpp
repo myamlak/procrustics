@@ -292,6 +292,50 @@ TEST(SymmetricEigenTest, MixedMagnitudesKeepTheBars) {
   EXPECT_TRUE(std::is_sorted(values.begin(), values.end()));
 }
 
+TEST(SymmetricEigenTest, RankDeficientMetricsKeepTheirSpectrum) {
+  // The metric G = B B^T of a redundant primitive set is rank-deficient by
+  // construction (benzene's 60 primitives have rank 36), so its spectrum is a
+  // cluster of exact zeros under a full-rank block. The per-pair deflation
+  // test exhausted the QL budget on this class; this row pins the fix.
+  constexpr std::size_t kOrder = 60;
+  constexpr std::size_t kRank = 36;
+  std::uint64_t state = 987654321;
+  const auto next = [&state]() {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return static_cast<double>(state >> 11) / 9007199254740992.0 - 1.0;
+  };
+  std::vector<double> b(kOrder * kRank, 0.0);
+  for (std::size_t i = 0; i < kOrder; ++i) {
+    for (std::size_t k = 0; k < kRank; ++k) {
+      const double columnScale = std::pow(10.0, -8.0 * static_cast<double>(k) /
+                                                    static_cast<double>(kRank - 1));
+      b[i * kRank + k] = next() * columnScale;
+    }
+  }
+  std::vector<double> a(kOrder * kOrder, 0.0);
+  for (std::size_t i = 0; i < kOrder; ++i) {
+    for (std::size_t j = i; j < kOrder; ++j) {
+      double sum = 0.0;
+      for (std::size_t k = 0; k < kRank; ++k) {
+        sum += b[i * kRank + k] * b[j * kRank + k];
+      }
+      a[i * kOrder + j] = sum;
+      a[j * kOrder + i] = sum;
+    }
+  }
+  std::vector<double> work = a;
+  std::vector<double> values;
+  std::vector<double> vectors;
+  ASSERT_TRUE(SymmetricEigen(work, kOrder, values, vectors));
+  EXPECT_LE(Residual(a, values, vectors, kOrder), 1e-12 * MaxAbs(a));
+  EXPECT_LE(OrthogonalityDefect(vectors, kOrder), 1e-13);
+  EXPECT_TRUE(std::is_sorted(values.begin(), values.end()));
+  const double largest = *std::max_element(values.begin(), values.end());
+  EXPECT_LE(std::abs(values.front()), 1e-8 * largest);
+}
+
 TEST(SymmetricEigenTest, CrossChecksWithinAnIndependentAlgorithm) {
   for (std::size_t n : {3U, 7U, 12U, 25U}) {
     const std::vector<double> a = RandomSymmetric(n, 100 + n);

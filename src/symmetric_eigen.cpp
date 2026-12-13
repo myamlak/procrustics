@@ -116,14 +116,33 @@ bool SymmetricEigen(std::vector<double>& matrix, std::size_t n, std::vector<doub
   // The implicit QL iteration with Wilkinson shifts (the same section): d is
   // the diagonal, e the subdiagonal. Rotations accumulate into the
   // eigenvectors, which now hold Q, so the final columns are Q S.
+  //
+  // The deflation test compares each subdiagonal with the matrix's own largest
+  // diagonal magnitude, not with the two neighbouring diagonals. The metric G
+  // is rank-deficient whenever the primitive set is redundant (benzene's 60
+  // primitives have rank 36), so it carries a cluster of exact zero
+  // eigenvalues; a per-pair test there demands a coupling below eps times a
+  // diagonal of about 1e-17, which rounding cannot reach, and the iteration
+  // then spends its whole budget on a block that is converged already.
+  // Measured on 60x60 rank-36 random metrics: the per-pair test exhausted the
+  // budget in 19 of 40 cases, the matrix-scale test in none (worst 15 shifts),
+  // both reproducing numpy's spectrum. The trade: an eigenvalue is accurate to
+  // the roundoff of the largest magnitude, so an individually tiny eigenvalue
+  // carries an absolute error of about eps * ||T|| rather than a relative one -
+  // the precision the library's use of G (a pseudo-inverse cut relative to the
+  // largest eigenvalue) asks for.
   const double eps = std::numeric_limits<double>::epsilon();
+  double magnitude = 0.0;
+  for (double value : diagonal) {
+    magnitude = std::max(magnitude, std::abs(value));
+  }
+  const double threshold = eps * magnitude;
   for (std::size_t l = 0; l < n; ++l) {
     std::size_t iterations = 0;
     for (;;) {
       std::size_t m = l;
       for (; m + 1 < n; ++m) {
-        const double scale = std::abs(diagonal[m]) + std::abs(diagonal[m + 1]);
-        if (std::abs(subdiagonal[m]) <= eps * scale) {
+        if (std::abs(subdiagonal[m]) <= threshold) {
           break;
         }
       }
