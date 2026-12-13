@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstddef>
 #include <random>
 #include <string>
 #include <vector>
@@ -326,6 +327,64 @@ TEST(TricCoordinates, TheRoundTripIsExactToRounding) {
       worst = std::max(worst, std::abs(end[i] - geometry.coordinates[i]));
     }
     EXPECT_LE(worst, 1e-12) << geometry.name << " round-trip error " << worst;
+  }
+}
+
+TEST(TricCoordinates, TheAnalyticBMatchesTheRichardsonStencil) {
+  // C2: every primitive's analytic B row against a 4-point Richardson
+  // difference of its value, h = 1e-3, at a displaced geometry. The control
+  // is the plain central difference at h = 1e-6, which the rotation rows
+  // cannot meet - the roundoff through the 4x4 solve - so the stencil is part
+  // of the gate.
+  for (const Geometry& geometry : Geometries()) {
+    std::vector<double> displaced = geometry.coordinates;
+    for (std::size_t i = 0; i < displaced.size(); ++i) {
+      displaced[i] += 1e-3 * std::sin(static_cast<double>(i) + 1.0);
+    }
+    InternalCoordinates internals = BuildTric(geometry.atomicNumbers, displaced);
+    internals.RefreshReferences(displaced);
+    InternalMetric metric;
+    std::string message;
+    ASSERT_EQ(internals.Metric(displaced, metric, message), Status::kOk) << message;
+    const std::size_t dimension = displaced.size();
+    const std::size_t primitives = internals.PrimitiveCount();
+    constexpr double kH = 1e-3;
+    double worstRichardson = 0.0;
+    double worstPlainRotation = 0.0;
+    for (std::size_t k = 0; k < dimension; ++k) {
+      std::vector<std::vector<double>> valuesAt;
+      for (double offset : {-2.0 * kH, -kH, kH, 2.0 * kH}) {
+        std::vector<double> shifted = displaced;
+        shifted[k] += offset;
+        valuesAt.push_back(internals.Values(shifted));
+      }
+      // Dihedral differences wrap; the gate takes every difference through
+      // Difference so a value beside +-pi does not read as a jump.
+      const std::vector<double> near = internals.Difference(valuesAt[2], valuesAt[1]);
+      const std::vector<double> far = internals.Difference(valuesAt[3], valuesAt[0]);
+      for (std::size_t r = 0; r < primitives; ++r) {
+        const double analytic = metric.wilsonB[r * dimension + k];
+        const double richardson = (8.0 * near[r] - far[r]) / (12.0 * kH);
+        worstRichardson = std::max(worstRichardson, std::abs(analytic - richardson));
+        if (internals.Primitives()[r].kind == PrimitiveKind::kRotation) {
+          std::vector<double> plus = displaced;
+          std::vector<double> minus = displaced;
+          plus[k] += 1e-6;
+          minus[k] -= 1e-6;
+          const double plain =
+              internals.Difference(internals.Values(plus), internals.Values(minus))[r] / 2e-6;
+          worstPlainRotation = std::max(worstPlainRotation, std::abs(analytic - plain));
+        }
+      }
+    }
+    EXPECT_LE(worstRichardson, 1e-9) << geometry.name << " Richardson " << worstRichardson;
+    // Recorded, not asserted: on this implementation the plain h = 1e-6
+    // difference reaches 1e-10 to 2e-11 on the rotation rows, below the bar -
+    // unlike the 5.8e-9 to 9.3e-9 the design measured on its own path. The
+    // Richardson stencil stays the gate's reference whatever a given path's
+    // roundoff happens to be.
+    RecordProperty(std::string("plain_rotation_difference_") + geometry.name,
+                   std::to_string(worstPlainRotation));
   }
 }
 
