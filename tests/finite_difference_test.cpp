@@ -187,6 +187,125 @@ TEST(FiniteDifferenceSurface, AQuadraticBondSurfaceIsDifferentiatedAccurately) {
   RecordProperty("hessian_quadratic", Scientific(difference));
 }
 
+/// An inner surface whose behaviour changes after the centre evaluation:
+/// later calls can fail, drop the gradient, or report non-convergence.
+class PerturbedSurface final : public Surface {
+ public:
+  enum class Mode { kFail, kDropGradient, kNotConverged };
+
+  PerturbedSurface(Surface& inner, Mode mode) : inner_(inner), mode_(mode) {}
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    ++calls;
+    const Status status = inner_.Evaluate(coordinates, request, point, message);
+    if (status != Status::kOk || calls == 1) {
+      return status;
+    }
+    switch (mode_) {
+      case Mode::kFail:
+        message = "perturbed surface: the displaced evaluation failed";
+        return Status::kSurfaceFailed;
+      case Mode::kDropGradient:
+        point.gradient.clear();
+        point.fulfilled = Request::kNone;
+        return Status::kOk;
+      case Mode::kNotConverged:
+        point.converged = false;
+        return Status::kOk;
+    }
+    return Status::kOk;
+  }
+
+  std::size_t calls = 0;
+
+ private:
+  Surface& inner_;
+  Mode mode_;
+};
+
+TEST(FiniteDifferenceSurface, ADisplacedFailureReturnsItsStatus) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter inner(morse, 9);
+  PerturbedSurface perturbed(inner, PerturbedSurface::Mode::kFail);
+  FiniteDifferenceSurface surface(perturbed);
+  const std::vector<double> at = morse.ReferenceGeometry();
+  SurfacePoint point;
+  std::string message;
+  EXPECT_EQ(surface.Evaluate(at, Request::kHessian, point, message), Status::kSurfaceFailed);
+  EXPECT_FALSE(message.empty());
+}
+
+TEST(FiniteDifferenceSurface, ADisplacedNonConvergenceFlagsThePoint) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter inner(morse, 9);
+  PerturbedSurface perturbed(inner, PerturbedSurface::Mode::kNotConverged);
+  FiniteDifferenceSurface surface(perturbed);
+  const std::vector<double> at = morse.ReferenceGeometry();
+  SurfacePoint point;
+  std::string message;
+  EXPECT_EQ(surface.Evaluate(at, Request::kHessian, point, message), Status::kOk);
+  EXPECT_FALSE(point.converged);
+  EXPECT_TRUE(HasRequest(point.fulfilled, Request::kHessian));
+  EXPECT_EQ(point.hessian.size(), 81U);
+}
+
+TEST(FiniteDifferenceSurface, ARefusedGradientAtADisplacedPointIsUnsupported) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter inner(morse, 9);
+  PerturbedSurface perturbed(inner, PerturbedSurface::Mode::kDropGradient);
+  FiniteDifferenceSurface surface(perturbed);
+  const std::vector<double> at = morse.ReferenceGeometry();
+  SurfacePoint point;
+  std::string message;
+  EXPECT_EQ(surface.Evaluate(at, Request::kHessian, point, message), Status::kUnsupported);
+}
+
+TEST(FiniteDifferenceSurface, ACentreNonConvergenceReturnsNoHessian) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter inner(morse, 9);
+  // The first evaluation is the centre; force it not to converge.
+  class CentreSurface final : public Surface {
+   public:
+    explicit CentreSurface(Surface& inner) : inner_(inner) {}
+
+    Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                    std::string& message) override {
+      const Status status = inner_.Evaluate(coordinates, request, point, message);
+      if (status == Status::kOk) {
+        point.converged = false;
+      }
+      return status;
+    }
+
+   private:
+    Surface& inner_;
+  };
+  CentreSurface centre(inner);
+  FiniteDifferenceSurface surface(centre);
+  const std::vector<double> at = morse.ReferenceGeometry();
+  SurfacePoint point;
+  std::string message;
+  EXPECT_EQ(surface.Evaluate(at, Request::kEnergy | Request::kHessian, point, message),
+            Status::kOk);
+  EXPECT_FALSE(point.converged);
+  EXPECT_FALSE(HasRequest(point.fulfilled, Request::kHessian));
+  EXPECT_FALSE(HasRequest(point.fulfilled, Request::kGradient));
+  EXPECT_TRUE(HasRequest(point.fulfilled, Request::kEnergy));
+  EXPECT_TRUE(point.hessian.empty());
+}
+
+TEST(FiniteDifferenceSurface, ANonPositiveStepIsRefused) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter inner(morse, 9);
+  FiniteDifferenceSurface surface(inner, 0.0);
+  const std::vector<double> at = morse.ReferenceGeometry();
+  SurfacePoint point;
+  std::string message;
+  EXPECT_EQ(surface.Evaluate(at, Request::kHessian, point, message), Status::kInvalidArgument);
+  EXPECT_FALSE(message.empty());
+}
+
 TEST(FiniteDifferenceSurface, EnergyAndGradientPassThrough) {
   const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
   ModelAdapter inner(morse, 9);

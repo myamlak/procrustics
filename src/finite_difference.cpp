@@ -18,6 +18,10 @@ double FiniteDifferenceSurface::Step() const noexcept { return _step; }
 
 Status FiniteDifferenceSurface::Evaluate(std::span<const double> coordinates, Request request,
                                          SurfacePoint& point, std::string& message) {
+  if (_step <= 0.0) {
+    message = "finite-difference surface: the step must be positive";
+    return Status::kInvalidArgument;
+  }
   if (!HasRequest(request, Request::kHessian)) {
     if (HasRequest(request, Request::kGradient)) {
       ++_gradientCalls;
@@ -45,7 +49,7 @@ Status FiniteDifferenceSurface::Evaluate(std::span<const double> coordinates, Re
     message = "finite-difference surface: the inner surface did not converge at the centre";
     point = centre;
     point.converged = false;
-    point.fulfilled = (centre.fulfilled & request) | Request::kEnergy;
+    point.fulfilled = centre.fulfilled & request;
     point.hessian.clear();
     return Status::kOk;
   }

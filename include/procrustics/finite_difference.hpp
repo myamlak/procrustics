@@ -24,11 +24,11 @@ namespace procrustics {
 /// point are the inner surface's own at the centre, so the point is the same
 /// number the inner surface would have given.
 ///
-/// The step is in Bohr; 1e-3 is the design's default, at which a Hessian
-/// from gradients is accurate to a few 1e-5 Eh/Bohr^2 on a smooth surface.
-/// A displaced evaluation that fails or does not converge fails the whole
-/// call rather than returning a Hessian built from numbers that must not be
-/// used.
+/// The step is in Bohr; 1e-3 is the design's default, at which a Hessian from
+/// gradients agrees with the analytic one to a few 1e-5 of the largest matrix
+/// element on the smooth model surfaces. A displaced evaluation that fails
+/// returns its status; one that does not converge returns the point with
+/// converged false, whose numbers the caller must not use.
 /// \ingroup procrustics-optimizer
 class FiniteDifferenceSurface final : public Surface {
  public:
@@ -47,7 +47,8 @@ class FiniteDifferenceSurface final : public Surface {
   /// \returns Status::kOk when the results were produced; the inner surface's
   /// status when a passed-through request or a displaced evaluation fails;
   /// Status::kUnsupported when a Hessian is requested and the inner surface
-  /// does not produce gradients.
+  /// does not produce gradients; Status::kInvalidArgument when the step is
+  /// not positive.
   Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
                   std::string& message) override;
 
