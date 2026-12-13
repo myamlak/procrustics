@@ -1,0 +1,110 @@
+cmake_minimum_required(VERSION 3.25)
+
+# Standalone boundary: no dependencies beyond the standard library, no PCH,
+# no foreign targets, paths or types.
+project(procrustics VERSION 0.1.0 LANGUAGES CXX)
+
+if (CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(PROCRUSTICS_TOP_LEVEL ON)
+else()
+    set(PROCRUSTICS_TOP_LEVEL OFF)
+endif()
+
+option(PROCRUSTICS_BUILD_TESTS "Build the procrustics test suite (gtest, FetchContent)"
+    ${PROCRUSTICS_TOP_LEVEL})
+
+# ON by default: a gate that is off until someone opts in is not a gate.
+option(PROCRUSTICS_WERROR "Treat warnings in procrustics's own code as errors" ON)
+
+add_library(procrustics
+    src/status.cpp
+)
+add_library(procrustics::procrustics ALIAS procrustics)
+
+target_include_directories(procrustics PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+
+target_compile_features(procrustics PUBLIC cxx_std_23)
+
+# TARGET-SCOPED on purpose: directory scope would also gate the fetched
+# GoogleTest targets.
+if (MSVC)
+    target_compile_options(procrustics PRIVATE /W4)
+    if (PROCRUSTICS_WERROR)
+        target_compile_options(procrustics PRIVATE /WX)
+    endif()
+else()
+    target_compile_options(procrustics PRIVATE -Wall -Wextra)
+    if (PROCRUSTICS_WERROR)
+        target_compile_options(procrustics PRIVATE -Werror)
+    endif()
+endif()
+
+# The install and export surface: an out-of-tree consumer configures against
+# a clean prefix with find_package(procrustics). A library that is only ever
+# consumed with add_subdirectory would not need this; the consumer job in CI
+# exists so that this file cannot drift.
+include(GNUInstallDirs)
+
+install(TARGETS procrustics
+    EXPORT procrusticsTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+install(EXPORT procrusticsTargets
+    FILE procrusticsTargets.cmake
+    NAMESPACE procrustics::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/procrustics)
+
+include(CMakePackageConfigHelpers)
+
+configure_package_config_file(cmake/procrusticsConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/procrusticsConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/procrustics)
+
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/procrusticsConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMinorVersion)
+
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/procrusticsConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/procrusticsConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/procrustics)
+
+# The zero-warning Doxygen gate. Only a top-level build owns the docs: a
+# vendored tree must not require Doxygen from its consumer.
+if (PROCRUSTICS_TOP_LEVEL)
+    find_package(Doxygen QUIET)
+    if (DOXYGEN_FOUND)
+        add_custom_target(procrustics-docs
+            COMMAND ${DOXYGEN_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            COMMENT "procrustics API reference (zero-warning gate)"
+            VERBATIM)
+    endif()
+endif()
+
+if (PROCRUSTICS_BUILD_TESTS)
+    enable_testing()
+
+    include(FetchContent)
+    FetchContent_Declare(
+        googletest
+        URL https://github.com/google/googletest/archive/refs/tags/v1.17.0.zip
+        URL_HASH SHA256=40d4ec942217dcc84a9ebe2a68584ada7d4a33a8ee958755763278ea1c5e18ff)
+    FetchContent_MakeAvailable(googletest)
+
+    add_executable(procrustics-tests
+        tests/surface_test.cpp)
+    target_include_directories(procrustics-tests PRIVATE tests)
+    target_link_libraries(procrustics-tests PRIVATE procrustics gtest gtest_main)
+
+    include(GoogleTest)
+    gtest_discover_tests(procrustics-tests)
+endif()

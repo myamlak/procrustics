@@ -1,0 +1,8 @@
+@PACKAGE_INIT@
+
+# procrustics is a dependency-free C++23 library; the imported target
+# procrustics::procrustics carries the C++ standard requirement and the
+# include directory, so a consumer needs nothing else.
+include("${CMAKE_CURRENT_LIST_DIR}/procrusticsTargets.cmake")
+
+check_required_components(procrustics)

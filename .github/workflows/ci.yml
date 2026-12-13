@@ -1,0 +1,228 @@
+name: CI
+
+on:
+  # NO PATH FILTER ON ANY TRIGGER IN THIS FILE. A push whose changed-file
+  # set cannot be computed does not run a smaller CI - it runs nothing,
+  # silently, and reports no check-suite either. A gate that looks exactly
+  # like a gate and never runs is the hazard this file exists to avoid.
+  push:
+    branches: [main]
+  # A public repository that only runs on push gives a contributor no signal
+  # at all; pull requests require their own trigger for required checks to
+  # report on them.
+  pull_request:
+    branches: [main]
+  # The gap-closer: start a run against any ref carrying this file, from the
+  # Actions UI or `gh workflow run ci.yml --ref <ref>`, with no push event.
+  workflow_dispatch:
+
+# Cancel a still-running older run when a newer push lands on the same ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The matrix is LEAN by instruction until repository visibility and runner
+# availability allowed more: Linux x64 gcc and clang Debug+Release, Windows
+# x64 MSVC Debug+Release, macOS arm64 and x64, ASan+UBSan, the zero-warning
+# Doxygen gate and the out-of-tree consumer job. A private repository's
+# Actions minutes count against the owner's quota, so a leg is added only
+# when it buys coverage this list does not already have.
+#
+# STANDARD HOSTED LABELS ONLY. Larger runners are billed and would break the
+# free assumption - never add one here.
+#
+# Tool and action versions are pinned: checkout v7.0.1, msvc-dev-cmd v1.13.0,
+# Doxygen 1.18.0 (the release the Doxyfile's gate was measured against),
+# llvm.sh 21.
+
+jobs:
+  # -------------------------------------------------------------------------
+  # windows-latest, MSVC, Debug + Release.
+  # -------------------------------------------------------------------------
+  windows-msvc:
+    name: windows-msvc ${{ matrix.build_type }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build_type: Release
+          - build_type: Debug
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ilammy/msvc-dev-cmd@v1.13.0
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  # -------------------------------------------------------------------------
+  # ubuntu-latest, GCC and Clang, Debug + Release.
+  # Clang comes from apt.llvm.org: the image's own clang is older than the
+  # C++23 subset this library expects from libstdc++.
+  # -------------------------------------------------------------------------
+  linux-x86:
+    name: linux-x86 ${{ matrix.compiler }} ${{ matrix.build_type }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            build_type: Release
+            cc: gcc
+            cxx: g++
+          - compiler: gcc
+            build_type: Debug
+            cc: gcc
+            cxx: g++
+          - compiler: clang
+            build_type: Release
+            cc: clang-21
+            cxx: clang++-21
+          - compiler: clang
+            build_type: Debug
+            cc: clang-21
+            cxx: clang++-21
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install LLVM 21 (clang legs only)
+        if: matrix.compiler == 'clang'
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+      - name: Build
+        run: cmake --build build -j 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  # -------------------------------------------------------------------------
+  # ubuntu-latest, AddressSanitizer + UndefinedBehaviorSanitizer. For code
+  # that walks std::span coordinate arrays and indexes dense Hessians, an
+  # out-of-bounds read or a signed-overflow is exactly what the value tests
+  # cannot see.
+  # -------------------------------------------------------------------------
+  linux-sanitizers:
+    name: linux-sanitizers asan+ubsan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Configure (ASan + UBSan)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build -j 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  # -------------------------------------------------------------------------
+  # macOS, AppleClang: macos-latest is Apple Silicon, macos-15-intel is the
+  # x64 runner. Two more libms under the same code.
+  # -------------------------------------------------------------------------
+  macos:
+    name: macos ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            label: arm64
+          - runner: macos-15-intel
+            label: x64
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j 3
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  # -------------------------------------------------------------------------
+  # The zero-warning Doxygen gate, as its own blocking leg on every push and
+  # every pull request. Two assertions beyond the build itself:
+  #   * Doxygen must be found at configure time: find_package(Doxygen QUIET)
+  #     leaves the procrustics-docs target undefined when it is not, and the
+  #     build then dies with "No rule to make target". The cache is tested
+  #     for the NOTFOUND sentinel, not merely for the variable's presence.
+  #   * the version in the Doxyfile must equal the one in CMakeLists.txt, or
+  #     the published reference would name a version the code is not.
+  # -------------------------------------------------------------------------
+  docs:
+    name: docs (zero-warning Doxygen gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Doxygen 1.18.0 (pinned release)
+        run: |
+          curl -L -sS -o /tmp/doxygen.tar.gz https://github.com/doxygen/doxygen/releases/download/Release_1_18_0/doxygen-1.18.0.linux.bin.tar.gz
+          tar -xzf /tmp/doxygen.tar.gz -C /tmp
+          echo "$(dirname "$(find /tmp/doxygen-1.18.0 -name doxygen -type f | head -1)")" >> "$GITHUB_PATH"
+      - name: Configure (tests off - this job's subject is the docs gate)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPROCRUSTICS_BUILD_TESTS=OFF
+      - name: Assert the gate is wired (Doxygen found at configure time)
+        run: |
+          if grep -q '^DOXYGEN_EXECUTABLE:FILEPATH=.*-NOTFOUND' build/CMakeCache.txt; then
+            echo "Doxygen was not found at configure time, so the procrustics-docs target does not exist and this gate could not run."
+            exit 1
+          fi
+          if ! grep -q '^DOXYGEN_EXECUTABLE:FILEPATH=' build/CMakeCache.txt; then
+            echo "build/CMakeCache.txt carries no DOXYGEN_EXECUTABLE path, so the procrustics-docs target cannot be assumed to exist."
+            exit 1
+          fi
+      - name: Assert the Doxyfile version equals the CMake project version
+        run: |
+          version="$(sed -n 's/^project(procrustics VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)"
+          doxyfile_version="$(sed -n 's/^PROJECT_NUMBER *= *\([0-9][0-9.]*\).*/\1/p' Doxyfile)"
+          echo "CMakeLists.txt: $version; Doxyfile: $doxyfile_version"
+          test "$version" = "$doxyfile_version"
+      - name: Docs (zero-warning Doxygen gate)
+        run: cmake --build build --target procrustics-docs
+      - name: Assert the generated reference exists
+        run: test -f build/doxygen/html/index.html
+
+  # -------------------------------------------------------------------------
+  # The out-of-tree consumer job: install the package to a clean prefix and
+  # build a separate CMake project against it with find_package. A package
+  # that is only ever consumed with add_subdirectory can rot here without any
+  # other leg noticing.
+  # -------------------------------------------------------------------------
+  consumer:
+    name: consumer (installed package, find_package)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Configure the library (tests off)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPROCRUSTICS_BUILD_TESTS=OFF
+      - name: Build and install to a clean prefix
+        run: |
+          cmake --build build -j 4
+          cmake --install build --prefix "$PWD/prefix"
+      - name: Configure the consumer against the installed package
+        run: |
+          cmake -S tools/consumer -B consumer-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PWD/prefix"
+      - name: Build and run the consumer
+        run: |
+          cmake --build consumer-build
+          ./consumer-build/procrustics-consumer
