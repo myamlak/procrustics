@@ -762,6 +762,120 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     hessian = startHessian;
   }
 
+  // The step-basis Hessian builders, shared by the saddle pre-pass and the
+  // minimiser's step.
+  const auto buildDelocalisedHessian = [&](const InternalMetric& metric) {
+    const std::size_t n = internals.PrimitiveCount();
+    const std::size_t active = metric.activeCount;
+    std::vector<double> hd(active * active, 0.0);
+    for (std::size_t k = 0; k < active; ++k) {
+      for (std::size_t l = 0; l < active; ++l) {
+        double sum = 0.0;
+        for (std::size_t p = 0; p < n; ++p) {
+          double rowSum = 0.0;
+          for (std::size_t q = 0; q < n; ++q) {
+            rowSum += hessian[p * n + q] * metric.delocalised[q * active + l];
+          }
+          sum += metric.delocalised[p * active + k] * rowSum;
+        }
+        hd[k * active + l] = sum;
+      }
+    }
+    return hd;
+  };
+  const auto cartesianStepHessian = [&]() {
+    const RigidProjector projector(coordinates);
+    std::vector<double> p(dimension * dimension, 0.0);
+    for (std::size_t j = 0; j < dimension; ++j) {
+      std::vector<double> column(dimension, 0.0);
+      column[j] = 1.0;
+      projector.Project(column);
+      for (std::size_t i = 0; i < dimension; ++i) {
+        p[i * dimension + j] = column[i];
+      }
+    }
+    std::vector<double> ph(dimension * dimension, 0.0);
+    for (std::size_t i = 0; i < dimension; ++i) {
+      for (std::size_t j = 0; j < dimension; ++j) {
+        double sum = 0.0;
+        for (std::size_t k = 0; k < dimension; ++k) {
+          sum += p[i * dimension + k] * hessian[k * dimension + j];
+        }
+        ph[i * dimension + j] = sum;
+      }
+    }
+    std::vector<double> hd(dimension * dimension, 0.0);
+    for (std::size_t i = 0; i < dimension; ++i) {
+      for (std::size_t j = 0; j < dimension; ++j) {
+        double sum = 0.0;
+        for (std::size_t k = 0; k < dimension; ++k) {
+          sum += ph[i * dimension + k] * p[k * dimension + j];
+        }
+        const double penalty = (i == j ? 1.0 : 0.0) - p[i * dimension + j];
+        hd[i * dimension + j] = sum + 1e3 * penalty;
+      }
+    }
+    return hd;
+  };
+  std::vector<double> followedMode;  // the followed eigenvector, step basis's primitive space
+  const auto chooseFollowedMode = [&](const HessianEigen& eigen, const InternalMetric* metric) {
+    std::size_t best = 0;
+    double bestOverlap = -1.0;
+    std::vector<double> bestMode;
+    for (std::size_t k = 0; k < eigen.values.size(); ++k) {
+      std::vector<double> mode;
+      if (metric != nullptr) {
+        const std::size_t n = internals.PrimitiveCount();
+        const std::size_t active = metric->activeCount;
+        mode.assign(n, 0.0);
+        for (std::size_t r = 0; r < n; ++r) {
+          for (std::size_t j = 0; j < active; ++j) {
+            mode[r] += metric->delocalised[r * active + j] * eigen.vectors[j * active + k];
+          }
+        }
+      } else {
+        mode.assign(dimension, 0.0);
+        for (std::size_t i = 0; i < dimension; ++i) {
+          mode[i] = eigen.vectors[i * dimension + k];
+        }
+      }
+      double overlap = 0.0;
+      if (followedMode.empty()) {
+        overlap = k == 0 ? 1.0 : 0.0;
+      } else {
+        for (std::size_t i = 0; i < mode.size(); ++i) {
+          overlap += mode[i] * followedMode[i];
+        }
+      }
+      if (std::abs(overlap) > bestOverlap) {
+        bestOverlap = std::abs(overlap);
+        best = k;
+        bestMode = mode;
+      }
+    }
+    followedMode = bestMode;
+    return best;
+  };
+
+  if (saddle) {
+    // The start's negative curvature is what the search climbs; a start with
+    // none has no mode to follow.
+    HessianEigen startEigen;
+    if (internal) {
+      const InternalMetric startMetric = internals.Metric(coordinates);
+      startEigen = Decompose(buildDelocalisedHessian(startMetric), startMetric.activeCount);
+    } else {
+      startEigen = Decompose(hessian, dimension);
+    }
+    if (startEigen.negative == 0) {
+      result.status = Status::kUnsupported;
+      result.reason = FailureReason::kUnsupportedRequest;
+      result.message = "the start Hessian has no negative eigenvalue to follow";
+      result.coordinates = coordinates;
+      return result;
+    }
+  }
+
   double energy = point.energy;
   std::vector<double> gradient = point.gradient;
   std::uint64_t fingerprint = point.fingerprint;
@@ -777,6 +891,24 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       projector.Project(projectedGradient);
     }
     const Measurements measurements = Measure(projectedGradient, iteration > 0, previousStep);
+    // A saddle search decomposes the model Hessian before the convergence
+    // test: the negative count is part of the test and the followed mode is
+    // chosen by overlap with the previous step's.
+    std::optional<HessianEigen> saddleEigen;
+    std::size_t followedIndex = 0;
+    InternalMetric saddleMetric;
+    bool haveSaddleMetric = false;
+    if (saddle) {
+      if (internal) {
+        saddleMetric = internals.Metric(coordinates);
+        haveSaddleMetric = true;
+        saddleEigen = Decompose(buildDelocalisedHessian(saddleMetric), saddleMetric.activeCount);
+      } else {
+        saddleEigen = Decompose(cartesianStepHessian(), dimension);
+      }
+      followedIndex =
+          chooseFollowedMode(*saddleEigen, haveSaddleMetric ? &saddleMetric : nullptr);
+    }
     OptimizationStep row;
     row.energy = energy;
     row.maxForce = measurements.maxForce;
@@ -787,9 +919,83 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     row.actualChange = previousEnergyChange;
     row.fingerprint = fingerprint;
     row.hessianSource = source;
+    if (saddle) {
+      row.negativeEigenvalues = saddleEigen ? saddleEigen->negative : 0;
+      row.followedMode = followedIndex;
+    }
     result.trajectory.push_back(row);
 
-    if (Converged(measurements, options.profile, iteration > 0, previousEnergyChange)) {
+    if (Converged(measurements, options.profile, iteration > 0, previousEnergyChange) &&
+        (!saddle || (saddleEigen && saddleEigen->negative == 1))) {
+      if (saddle) {
+        // The gate: an exact Hessian at the point, with exactly one imaginary
+        // mode. An updated Hessian can carry a wrong-sign eigenvalue for many
+        // steps; only a recomputed one settles it.
+        SurfacePoint finalPoint;
+        std::string finalMessage;
+        ++result.surfaceCalls;
+        Status finalStatus = effective.Evaluate(
+            coordinates, Request::kEnergy | Request::kHessian, finalPoint, finalMessage);
+        std::vector<double> finalHessian;
+        if (finalStatus == Status::kOk && HasRequest(finalPoint.fulfilled, Request::kHessian) &&
+            finalPoint.hessian.size() == dimension * dimension) {
+          finalHessian = std::move(finalPoint.hessian);
+        } else {
+          FiniteDifferenceSurface local(surface);
+          ++result.surfaceCalls;
+          finalStatus = local.Evaluate(coordinates, Request::kHessian, finalPoint, finalMessage);
+          if (finalStatus == Status::kOk && HasRequest(finalPoint.fulfilled, Request::kHessian) &&
+              finalPoint.hessian.size() == dimension * dimension) {
+            finalHessian = std::move(finalPoint.hessian);
+          }
+        }
+        if (finalHessian.empty()) {
+          result.status = Status::kSurfaceFailed;
+          result.reason = FailureReason::kSurfaceFailed;
+          result.message =
+              "the transition-state search could not obtain a final Hessian: " + finalMessage;
+          result.coordinates = coordinates;
+          result.energy = energy;
+          return result;
+        }
+        std::size_t negatives = 0;
+        if (internal) {
+          const InternalMetric finalMetric = internals.Metric(coordinates);
+          const std::vector<double> internalFinal =
+              InternalHessianFromCartesian(internals, coordinates, gradient, finalHessian);
+          const std::size_t n = internals.PrimitiveCount();
+          const std::size_t active = finalMetric.activeCount;
+          std::vector<double> hd(active * active, 0.0);
+          for (std::size_t k = 0; k < active; ++k) {
+            for (std::size_t l = 0; l < active; ++l) {
+              double sum = 0.0;
+              for (std::size_t p = 0; p < n; ++p) {
+                double rowSum = 0.0;
+                for (std::size_t q = 0; q < n; ++q) {
+                  rowSum +=
+                      internalFinal[p * n + q] * finalMetric.delocalised[q * active + l];
+                }
+                sum += finalMetric.delocalised[p * active + k] * rowSum;
+              }
+              hd[k * active + l] = sum;
+            }
+          }
+          negatives = Decompose(hd, active).negative;
+        } else {
+          negatives = Decompose(finalHessian, dimension).negative;
+        }
+        if (negatives != 1) {
+          result.status = Status::kNotConverged;
+          result.message =
+              negatives == 0
+                  ? "the final Hessian has no imaginary mode; the search reached a minimum"
+                  : "the final Hessian has " + std::to_string(negatives) +
+                        " imaginary modes; the saddle is higher than first order";
+          result.coordinates = coordinates;
+          result.energy = energy;
+          return result;
+        }
+      }
       result.status = Status::kOk;
       result.coordinates = coordinates;
       result.energy = energy;
@@ -823,21 +1029,13 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         }
         gd[k] = sum;
       }
-      std::vector<double> hd(active * active, 0.0);
-      for (std::size_t k = 0; k < active; ++k) {
-        for (std::size_t l = 0; l < active; ++l) {
-          double sum = 0.0;
-          for (std::size_t p = 0; p < n; ++p) {
-            double rowSum = 0.0;
-            for (std::size_t q = 0; q < n; ++q) {
-              rowSum += hessian[p * n + q] * metric.delocalised[q * active + l];
-            }
-            sum += metric.delocalised[p * active + k] * rowSum;
-          }
-          hd[k * active + l] = sum;
-        }
+      RfoStep rfo;
+      if (saddle) {
+        rfo = SaddleStep(*saddleEigen, gd, active, trustRadius, followedIndex);
+      } else {
+        const std::vector<double> hd = buildDelocalisedHessian(metric);
+        rfo = RestrictedStep(hd, gd, active, trustRadius);
       }
-      const RfoStep rfo = RestrictedStep(hd, gd, active, trustRadius);
       negative = rfo.negative;
       predicted = rfo.predicted;
       stepNorm = NormOf(rfo.step);
@@ -857,38 +1055,13 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     } else {
       // P H P + 1e3 (I - P) on the rigid modes, with P formed by projecting
       // the identity's columns.
-      const RigidProjector projector(coordinates);
-      std::vector<double> p(dimension * dimension, 0.0);
-      for (std::size_t j = 0; j < dimension; ++j) {
-        std::vector<double> column(dimension, 0.0);
-        column[j] = 1.0;
-        projector.Project(column);
-        for (std::size_t i = 0; i < dimension; ++i) {
-          p[i * dimension + j] = column[i];
-        }
+      RfoStep rfo;
+      if (saddle) {
+        rfo = SaddleStep(*saddleEigen, projectedGradient, dimension, trustRadius, followedIndex);
+      } else {
+        const std::vector<double> hd = cartesianStepHessian();
+        rfo = RestrictedStep(hd, projectedGradient, dimension, trustRadius);
       }
-      std::vector<double> ph(dimension * dimension, 0.0);
-      for (std::size_t i = 0; i < dimension; ++i) {
-        for (std::size_t j = 0; j < dimension; ++j) {
-          double sum = 0.0;
-          for (std::size_t k = 0; k < dimension; ++k) {
-            sum += p[i * dimension + k] * hessian[k * dimension + j];
-          }
-          ph[i * dimension + j] = sum;
-        }
-      }
-      std::vector<double> hd(dimension * dimension, 0.0);
-      for (std::size_t i = 0; i < dimension; ++i) {
-        for (std::size_t j = 0; j < dimension; ++j) {
-          double sum = 0.0;
-          for (std::size_t k = 0; k < dimension; ++k) {
-            sum += ph[i * dimension + k] * p[k * dimension + j];
-          }
-          const double penalty = (i == j ? 1.0 : 0.0) - p[i * dimension + j];
-          hd[i * dimension + j] = sum + 1e3 * penalty;
-        }
-      }
-      const RfoStep rfo = RestrictedStep(hd, projectedGradient, dimension, trustRadius);
       negative = rfo.negative;
       predicted = rfo.predicted;
       stepNorm = NormOf(rfo.step);
@@ -930,6 +1103,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       result.trajectory.back().backTransformIterations = backTransform.iterations;
       result.trajectory.back().backTransformResidual = backTransform.projectedResidual;
       result.trajectory.back().backTransformFallback = backTransform.fellBackToFirstOrder;
+      result.trajectory.back().followedMode = followedIndex;
       trustRadius = std::max(0.5 * trustRadius, 1e-4);
       if (consecutiveRejections >= 3 || trustRadius <= 1e-4) {
         if (!usable) {
@@ -950,7 +1124,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
 
     const double actual = trialPoint.energy - energy;
     const double ratio = std::abs(predicted) > 1e-14 ? actual / predicted : 1.0;
-    if (actual > 1e-9 && ratio < 0.0) {
+    if (!saddle && actual > 1e-9 && ratio < 0.0) {
       for (std::size_t i = 0; i < dimension; ++i) {
         coordinates[i] -= cartesianStep[i];
       }
@@ -961,6 +1135,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       result.trajectory.back().backTransformIterations = backTransform.iterations;
       result.trajectory.back().backTransformResidual = backTransform.projectedResidual;
       result.trajectory.back().backTransformFallback = backTransform.fellBackToFirstOrder;
+      result.trajectory.back().followedMode = followedIndex;
       trustRadius = std::max(0.25 * stepNorm, 1e-4);
       if (consecutiveRejections >= 3 || trustRadius <= 1e-4) {
         std::string diagnosis;
@@ -994,17 +1169,26 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       for (std::size_t r = 0; r < n; ++r) {
         y[r] = newGradient[r] - oldGradient[r];
       }
-      updateSkipped = !BfgsUpdate(hessian, s, y, n);
+      updateSkipped =
+          saddle ? !BofillUpdate(hessian, s, y, n) : !BfgsUpdate(hessian, s, y, n);
     } else {
       std::vector<double> y(dimension, 0.0);
       for (std::size_t i = 0; i < dimension; ++i) {
         y[i] = trialPoint.gradient[i] - gradient[i];
       }
-      updateSkipped = !BfgsUpdate(hessian, cartesianStep, y, dimension);
+      updateSkipped = saddle
+                          ? !BofillUpdate(hessian, cartesianStep, y, dimension)
+                          : !BfgsUpdate(hessian, cartesianStep, y, dimension);
     }
     source = HessianSource::kModel;
 
-    if (ratio > 0.75 && stepNorm > 0.8 * trustRadius) {
+    if (saddle) {
+      if (ratio > 0.5 && ratio < 2.0 && stepNorm > 0.8 * trustRadius) {
+        trustRadius = std::min(1.5 * trustRadius, 0.5);
+      } else if (!(ratio > 0.25 && ratio < 4.0)) {
+        trustRadius = std::max(0.5 * stepNorm, 1e-3);
+      }
+    } else if (ratio > 0.75 && stepNorm > 0.8 * trustRadius) {
       trustRadius = std::min(2.0 * trustRadius, 1.0);
     } else if (ratio < 0.25) {
       trustRadius = std::max(0.25 * stepNorm, 1e-3);
@@ -1020,6 +1204,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     result.trajectory.back().backTransformResidual = backTransform.projectedResidual;
     result.trajectory.back().backTransformFallback = backTransform.fellBackToFirstOrder;
     result.trajectory.back().negativeEigenvalues = negative;
+    result.trajectory.back().followedMode = followedIndex;
     previousEnergyChange = actual;
     previousStep = cartesianStep;
     energy = trialPoint.energy;
