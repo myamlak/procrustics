@@ -2,96 +2,185 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 namespace procrustics::internal {
 
 namespace {
 
-constexpr int kMaxSweeps = 50;
+/// The implicit QL iteration's per-eigenvalue budget: the published guard of
+/// the algorithm (30 shifts). A symmetric tridiagonal converges in a handful
+/// of Wilkinson-shifted iterations per eigenvalue; the guard fires only on a
+/// non-finite input.
+constexpr std::size_t kMaxQlIterations = 30;
 
 }  // namespace
 
-void SymmetricEigen(std::vector<double>& matrix, std::size_t n, std::vector<double>& eigenvalues,
+bool SymmetricEigen(std::vector<double>& matrix, std::size_t n, std::vector<double>& eigenvalues,
                     std::vector<double>& eigenvectors) {
   eigenvalues.assign(n, 0.0);
   eigenvectors.assign(n * n, 0.0);
+  if (n == 0) {
+    return true;
+  }
   for (std::size_t i = 0; i < n; ++i) {
     eigenvectors[i * n + i] = 1.0;
   }
-  if (n == 0) {
-    return;
+  if (n == 1) {
+    eigenvalues[0] = matrix[0];
+    return true;
   }
 
-  const auto at = [n, &matrix](std::size_t row, std::size_t column) -> double& {
-    return matrix[row * n + column];
-  };
-  const auto vec = [n, &eigenvectors](std::size_t row, std::size_t column) -> double& {
-    return eigenvectors[row * n + column];
-  };
+  // Golub & Van Loan, Algorithm 8.3.1: Householder reduction A = Q T Q^T with
+  // T tridiagonal. Each reflector acts on the trailing block and is applied
+  // as A <- A - v w^T - w v^T with w = p - (beta/2)(p^T v) v, p = beta A v;
+  // Q accumulates the same reflectors on the right, Q <- Q (I - beta v v^T).
+  std::vector<double> t = matrix;
+  std::vector<double> v(n);
+  std::vector<double> p(n);
+  std::vector<double> w(n);
 
-  for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
-    double largestDiagonal = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-      largestDiagonal = std::max(largestDiagonal, std::abs(at(i, i)));
+  for (std::size_t k = 0; k + 2 < n; ++k) {
+    // house() on x = T[k+1.., k]: sigma is x(2:n)^T x(2:n), the entries
+    // below the first of the vector.
+    double sigma = 0.0;
+    for (std::size_t i = k + 2; i < n; ++i) {
+      sigma += t[i * n + k] * t[i * n + k];
     }
-    double largestOffDiagonal = 0.0;
-    for (std::size_t p = 0; p < n; ++p) {
-      for (std::size_t q = p + 1; q < n; ++q) {
-        largestOffDiagonal = std::max(largestOffDiagonal, std::abs(at(p, q)));
+    if (sigma == 0.0) {
+      continue;
+    }
+    const double x0 = t[(k + 1) * n + k];
+    const double mu = std::sqrt(x0 * x0 + sigma);
+    // The Householder vector on indices k+1..n-1, in the house() convention:
+    // its first entry carries the shift so that the reflector sends the
+    // column to alpha e_1.
+    v[k + 1] = (x0 <= 0.0) ? x0 - mu : -sigma / (x0 + mu);
+    for (std::size_t i = k + 2; i < n; ++i) {
+      v[i] = t[i * n + k];
+    }
+    double vnorm2 = v[k + 1] * v[k + 1];
+    for (std::size_t i = k + 2; i < n; ++i) {
+      vnorm2 += v[i] * v[i];
+    }
+    const double beta = 2.0 / vnorm2;
+    // p = beta A v and w = p - (beta/2)(p^T v) v on the trailing block.
+    double pv = 0.0;
+    for (std::size_t i = k + 1; i < n; ++i) {
+      double sum = 0.0;
+      for (std::size_t j = k + 1; j < n; ++j) {
+        sum += t[i * n + j] * v[j];
+      }
+      p[i] = beta * sum;
+      pv += p[i] * v[i];
+    }
+    for (std::size_t i = k + 1; i < n; ++i) {
+      w[i] = p[i] - 0.5 * beta * pv * v[i];
+    }
+    for (std::size_t i = k + 1; i < n; ++i) {
+      for (std::size_t j = k + 1; j < n; ++j) {
+        t[i * n + j] -= v[i] * w[j] + w[i] * v[j];
       }
     }
-    if (largestOffDiagonal <= 1e-14 * std::max(largestDiagonal, 1e-300)) {
-      break;
+    // The reflector sends the column to +mu e_1 (u = x - mu e_1).
+    const double alpha = mu;
+    t[(k + 1) * n + k] = alpha;
+    t[k * n + (k + 1)] = alpha;
+    for (std::size_t i = k + 2; i < n; ++i) {
+      t[i * n + k] = 0.0;
+      t[k * n + i] = 0.0;
     }
-    for (std::size_t p = 0; p < n; ++p) {
-      for (std::size_t q = p + 1; q < n; ++q) {
-        const double apq = at(p, q);
-        if (std::abs(apq) <= 1e-300) {
-          continue;
-        }
-        const double theta = (at(q, q) - at(p, p)) / (2.0 * apq);
-        const double t =
-            (theta >= 0.0 ? 1.0 : -1.0) / (std::abs(theta) + std::sqrt(theta * theta + 1.0));
-        const double c = 1.0 / std::sqrt(t * t + 1.0);
-        const double s = t * c;
-        // A' = R^T A R, as a row rotation followed by a column rotation; the
-        // same rotation accumulates the eigenvectors: V' = V R.
-        for (std::size_t k = 0; k < n; ++k) {
-          const double akp = at(k, p);
-          const double akq = at(k, q);
-          at(k, p) = c * akp - s * akq;
-          at(k, q) = s * akp + c * akq;
-        }
-        for (std::size_t k = 0; k < n; ++k) {
-          const double apk = at(p, k);
-          const double aqk = at(q, k);
-          at(p, k) = c * apk - s * aqk;
-          at(q, k) = s * apk + c * aqk;
-        }
-        for (std::size_t k = 0; k < n; ++k) {
-          const double vkp = vec(k, p);
-          const double vkq = vec(k, q);
-          vec(k, p) = c * vkp - s * vkq;
-          vec(k, q) = s * vkp + c * vkq;
-        }
+    for (std::size_t row = 0; row < n; ++row) {
+      double dot = 0.0;
+      for (std::size_t i = k + 1; i < n; ++i) {
+        dot += eigenvectors[row * n + i] * v[i];
+      }
+      for (std::size_t i = k + 1; i < n; ++i) {
+        eigenvectors[row * n + i] -= beta * dot * v[i];
       }
     }
   }
 
-  // Order the eigenpairs by eigenvalue; the columns of the eigenvector matrix
-  // move with them.
+  std::vector<double> diagonal(n);
+  std::vector<double> subdiagonal(n, 0.0);
+  for (std::size_t i = 0; i < n; ++i) {
+    diagonal[i] = t[i * n + i];
+    if (i + 1 < n) {
+      subdiagonal[i] = t[(i + 1) * n + i];
+    }
+  }
+
+  // The implicit QL iteration with Wilkinson shifts (the same section): d is
+  // the diagonal, e the subdiagonal. Rotations accumulate into the
+  // eigenvectors, which now hold Q, so the final columns are Q S.
+  const double eps = std::numeric_limits<double>::epsilon();
+  for (std::size_t l = 0; l < n; ++l) {
+    std::size_t iterations = 0;
+    for (;;) {
+      std::size_t m = l;
+      for (; m + 1 < n; ++m) {
+        const double scale = std::abs(diagonal[m]) + std::abs(diagonal[m + 1]);
+        if (std::abs(subdiagonal[m]) <= eps * scale) {
+          break;
+        }
+      }
+      if (m == l) {
+        break;
+      }
+      if (++iterations > kMaxQlIterations) {
+        return false;
+      }
+      double g = (diagonal[l + 1] - diagonal[l]) / (2.0 * subdiagonal[l]);
+      double r = std::hypot(g, 1.0);
+      g = diagonal[m] - diagonal[l] + subdiagonal[l] / (g + std::copysign(r, g));
+      double s = 1.0;
+      double c = 1.0;
+      double shift = 0.0;
+      bool deflated = false;
+      for (std::size_t i = m; i-- > l;) {
+        const double f = s * subdiagonal[i];
+        const double b = c * subdiagonal[i];
+        r = std::hypot(f, g);
+        subdiagonal[i + 1] = r;
+        if (r == 0.0) {
+          diagonal[i + 1] -= shift;
+          subdiagonal[m] = 0.0;
+          deflated = true;
+          break;
+        }
+        s = f / r;
+        c = g / r;
+        g = diagonal[i + 1] - shift;
+        r = (diagonal[i] - g) * s + 2.0 * c * b;
+        shift = s * r;
+        diagonal[i + 1] = g + shift;
+        g = c * r - b;
+        for (std::size_t row = 0; row < n; ++row) {
+          const double left = eigenvectors[row * n + i];
+          const double right = eigenvectors[row * n + i + 1];
+          eigenvectors[row * n + i] = c * left - s * right;
+          eigenvectors[row * n + i + 1] = s * left + c * right;
+        }
+      }
+      if (deflated) {
+        continue;
+      }
+      diagonal[l] -= shift;
+      subdiagonal[l] = g;
+      subdiagonal[m] = 0.0;
+    }
+  }
+
+  // The QL iteration leaves the eigenvalues unordered; the callers take them
+  // ascending.
   std::vector<std::size_t> order(n);
   std::iota(order.begin(), order.end(), 0);
-  std::vector<double> diagonal(n);
-  for (std::size_t i = 0; i < n; ++i) {
-    diagonal[i] = at(i, i);
-  }
-  std::sort(order.begin(), order.end(),
-            [&diagonal](std::size_t left, std::size_t right) {
-              return diagonal[left] < diagonal[right];
-            });
+  std::sort(order.begin(), order.end(), [&diagonal](std::size_t left, std::size_t right) {
+    return diagonal[left] < diagonal[right];
+  });
   std::vector<double> sortedValues(n);
   std::vector<double> sortedVectors(n * n);
   for (std::size_t k = 0; k < n; ++k) {
@@ -102,6 +191,7 @@ void SymmetricEigen(std::vector<double>& matrix, std::size_t n, std::vector<doub
   }
   eigenvalues = std::move(sortedValues);
   eigenvectors = std::move(sortedVectors);
+  return true;
 }
 
 }  // namespace procrustics::internal

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 # Standalone boundary: no dependencies beyond the standard library, no PCH,
 # no foreign targets, paths or types.
-project(procrustics VERSION 0.5.0 LANGUAGES CXX)
+project(procrustics VERSION 0.6.0 LANGUAGES CXX)
 
 if (CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(PROCRUSTICS_TOP_LEVEL ON)
@@ -110,8 +110,9 @@ if (PROCRUSTICS_BUILD_TESTS)
         tests/model_surfaces.cpp
         tests/model_surfaces_test.cpp
         tests/optimizer_test.cpp
-        tests/surface_test.cpp)
-    target_include_directories(procrustics-tests PRIVATE tests)
+        tests/surface_test.cpp
+        tests/symmetric_eigen_test.cpp)
+    target_include_directories(procrustics-tests PRIVATE tests ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(procrustics-tests PRIVATE procrustics gtest gtest_main)
 
     include(GoogleTest)
