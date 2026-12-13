@@ -18,12 +18,88 @@
 
 namespace procrustics {
 
-OptimizationProfile NormalProfile() noexcept {
-  return OptimizationProfile{4.5e-4, 3.0e-4, 1.8e-3, 1.2e-3, 1e-6};
+Criteria CriteriaFor(Profile profile) noexcept {
+  switch (profile) {
+    case Profile::kLoose:
+      return Criteria{2.5e-3, 1.7e-3, 1.0e-2, 6.7e-3, 2.5e-5};
+    case Profile::kDefault:
+      return Criteria{4.5e-4, 3.0e-4, 1.8e-3, 1.2e-3, 1e-6};
+    case Profile::kTight:
+      return Criteria{1.5e-5, 1.0e-5, 6.0e-5, 4.0e-5, 1e-8};
+    case Profile::kVeryTight:
+      return Criteria{2.0e-6, 1.0e-6, 6.0e-6, 4.0e-6, 1e-10};
+    case Profile::kCustom:
+      return Criteria{};
+  }
+  return Criteria{};
 }
 
-OptimizationProfile TightProfile() noexcept {
-  return OptimizationProfile{1.5e-5, 1.0e-5, 6.0e-5, 4.0e-5, 1e-8};
+const char* ReasonId(Reason reason) noexcept {
+  switch (reason) {
+    case Reason::kNone:
+      return "";
+    case Reason::kStepLimit:
+      return "procrustics.v1.minimize.step-limit";
+    case Reason::kTrustCollapse:
+      return "procrustics.v1.minimize.trust-collapse";
+    case Reason::kGradientInconsistent:
+      return "procrustics.v1.surface.gradient-inconsistent";
+    case Reason::kSurfaceNotConverged:
+      return "procrustics.v1.surface.not-converged";
+    case Reason::kSurfaceError:
+      return "procrustics.v1.surface.error";
+    case Reason::kStartNotConverged:
+      return "procrustics.v1.surface.start-not-converged";
+    case Reason::kConstraintDependent:
+      return "procrustics.v1.constraint.dependent";
+    case Reason::kConstraintInfeasible:
+      return "procrustics.v1.constraint.infeasible";
+    case Reason::kConstraintDegenerate:
+      return "procrustics.v1.constraint.degenerate";
+    case Reason::kSymmetryInconsistent:
+      return "procrustics.v1.symmetry.inconsistent";
+    case Reason::kNonInvariantInternals:
+      return "procrustics.v1.coordinates.non-invariant";
+    case Reason::kTransitionStateUnsupported:
+      return "procrustics.v1.target.transition-state";
+    case Reason::kConstraintsUnsupported:
+      return "procrustics.v1.lbfgs.constraints";
+    case Reason::kInvalidInput:
+      return "procrustics.v1.input.invalid";
+    case Reason::kInvalidStart:
+      return "procrustics.v1.minimize.invalid-start";
+    case Reason::kEigenFailure:
+      return "procrustics.v1.minimize.eigen-failure";
+  }
+  return "";
+}
+
+Status StatusOf(Reason reason) noexcept {
+  switch (reason) {
+    case Reason::kNone:
+      return Status::kOk;
+    case Reason::kStepLimit:
+    case Reason::kTrustCollapse:
+    case Reason::kEigenFailure:
+      return Status::kNotConverged;
+    case Reason::kGradientInconsistent:
+    case Reason::kSurfaceNotConverged:
+    case Reason::kSurfaceError:
+    case Reason::kStartNotConverged:
+      return Status::kSurfaceFailed;
+    case Reason::kConstraintDependent:
+    case Reason::kConstraintInfeasible:
+    case Reason::kConstraintDegenerate:
+    case Reason::kSymmetryInconsistent:
+    case Reason::kNonInvariantInternals:
+    case Reason::kInvalidInput:
+    case Reason::kInvalidStart:
+      return Status::kInvalidArgument;
+    case Reason::kTransitionStateUnsupported:
+    case Reason::kConstraintsUnsupported:
+      return Status::kUnsupported;
+  }
+  return Status::kOk;
 }
 
 namespace {
@@ -137,6 +213,34 @@ double DistanceSquared(std::span<const double> positions, std::size_t i, std::si
 }
 
 /// The diagonal Lindh (1995) model force constants in primitive space.
+/// The kind-free model Hessian: bond 0.5, angle 0.2, dihedral 0.1, everything
+/// else 0.05, Eh/Bohr^2 on the diagonal (the design's kUnit).
+std::vector<double> UnitModelHessian(const InternalCoordinates& coordinates) {
+  const std::size_t n = coordinates.PrimitiveCount();
+  std::vector<double> hessian(n * n, 0.0);
+  for (std::size_t i = 0; i < n; ++i) {
+    double bar = 0.05;
+    switch (coordinates.Primitives()[i].kind) {
+      case PrimitiveKind::kBond:
+        bar = 0.5;
+        break;
+      case PrimitiveKind::kAngle:
+        bar = 0.2;
+        break;
+      case PrimitiveKind::kDihedral:
+        bar = 0.1;
+        break;
+      case PrimitiveKind::kInterFragmentBond:
+      case PrimitiveKind::kLinearBendX:
+      case PrimitiveKind::kLinearBendY:
+        bar = 0.05;
+        break;
+    }
+    hessian[i * n + i] = bar;
+  }
+  return hessian;
+}
+
 std::vector<double> ModelHessian(const InternalCoordinates& coordinates,
                                  std::span<const int> atomicNumbers,
                                  std::span<const double> positions) {
@@ -519,18 +623,18 @@ Measurements Measure(std::span<const double> projectedGradient, bool haveStep,
   return measurements;
 }
 
-bool Converged(const Measurements& measurements, const OptimizationProfile& profile, bool haveStep,
+bool Converged(const Measurements& measurements, const Criteria& criteria, bool haveStep,
                double energyChange) {
-  if (measurements.maxForce > profile.maxForce || measurements.rmsForce > profile.rmsForce) {
+  if (measurements.maxForce > criteria.maxForce || measurements.rmsForce > criteria.rmsForce) {
     return false;
   }
   if (!haveStep) {
     return false;
   }
-  const bool stepPass = measurements.maxStep <= profile.maxStep &&
-                        measurements.rmsStep <= profile.rmsStep &&
-                        std::abs(energyChange) <= std::max(profile.energyChange, 1e-12);
-  return stepPass || measurements.maxForce < profile.maxForce / 100.0;
+  const bool stepPass = measurements.maxStep <= criteria.maxStep &&
+                        measurements.rmsStep <= criteria.rmsStep &&
+                        std::abs(energyChange) <= std::max(criteria.energyChange, 1e-12);
+  return stepPass || measurements.maxForce < criteria.maxForce / 100.0;
 }
 
 /// Whether the surface's gradient agrees with a central difference of its
@@ -538,7 +642,8 @@ bool Converged(const Measurements& measurements, const OptimizationProfile& prof
 /// path; an evaluation that cannot be made counts as consistent.
 bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
                       std::span<const double> gradient, std::span<const double> step,
-                      std::size_t& surfaceCalls, std::string& message) {
+                      std::size_t& surfaceCalls, DirectionalTest& directional,
+                      std::string& message) {
   std::vector<double> direction(step.begin(), step.end());
   const double norm = NormOf(direction);
   if (norm == 0.0) {
@@ -571,6 +676,10 @@ bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
       (finiteDifference == 0.0 && analytic == 0.0) ||
       (std::signbit(finiteDifference) == std::signbit(analytic) &&
        std::abs(finiteDifference - analytic) <= 0.05 * std::abs(finiteDifference) + 1e-6);
+  directional.analytic = analytic;
+  directional.centralDifference = finiteDifference;
+  directional.step = kStep;
+  directional.consistent = consistent;
   if (!consistent) {
     message = "the gradient disagrees with a central difference of the energy along the step: "
               "g.p = " +
@@ -695,14 +804,38 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   OptimizationResult result;
   const std::size_t atomCount = atomicNumbers.size();
   if (atomCount == 0 || start.size() != 3 * atomCount) {
-    result.status = Status::kInvalidArgument;
+    result.reason = Reason::kInvalidInput;
+    result.status = StatusOf(result.reason);
     result.message = "the start geometry does not match the atom count";
     return result;
   }
   const bool saddle = options.target == Target::kTransitionState;
-  if (options.coordinates == CoordinateSystem::kTric) {
+  const Criteria criteria =
+      options.profile == Profile::kCustom ? options.custom : CriteriaFor(options.profile);
+  if (options.profile == Profile::kCustom && !(options.custom.maxForce > 0.0 &&
+                                               options.custom.rmsForce > 0.0 &&
+                                               options.custom.maxStep > 0.0 &&
+                                               options.custom.rmsStep > 0.0)) {
+    result.reason = Reason::kInvalidInput;
+    result.status = StatusOf(result.reason);
+    result.message = "a custom profile needs positive force and step bars";
+    return result;
+  }
+  if (options.coordinates == Coordinates::kTric) {
     result.status = Status::kUnsupported;
     result.message = "translation-rotation internal coordinates are not served yet";
+    return result;
+  }
+  if (options.coordinates == Coordinates::kCartesianLbfgs) {
+    result.status = Status::kUnsupported;
+    result.message = "the L-BFGS path is not served yet";
+    return result;
+  }
+  if (options.invariance == Invariance::kNone &&
+      options.coordinates != Coordinates::kCartesian) {
+    result.reason = Reason::kNonInvariantInternals;
+    result.status = StatusOf(result.reason);
+    result.message = "a non-invariant surface allows Cartesian steps only";
     return result;
   }
 
@@ -747,37 +880,38 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   SurfacePoint point;
   Status status = evaluate(coordinates, point);
   if (status != Status::kOk) {
-    result.status = status;
-    result.reason = status == Status::kUnsupported ? FailureReason::kUnsupportedRequest
-                                                   : FailureReason::kSurfaceFailed;
+    result.reason = status == Status::kInvalidArgument ? Reason::kInvalidInput
+                                                       : Reason::kSurfaceError;
+    result.status = StatusOf(result.reason);
     result.message = text;
     result.coordinates = coordinates;
     return result;
   }
   if (!HasRequest(point.fulfilled, Request::kGradient) || point.gradient.size() != dimension) {
-    result.status = Status::kUnsupported;
-    result.reason = FailureReason::kUnsupportedRequest;
+    result.reason = Reason::kSurfaceError;
+    result.status = StatusOf(result.reason);
     result.message = "the surface did not produce the gradient the optimiser needs";
     result.coordinates = coordinates;
     return result;
   }
   if (!point.converged) {
-    result.status = Status::kSurfaceFailed;
-    result.reason = FailureReason::kSurfaceNotConverged;
+    result.reason = Reason::kStartNotConverged;
+    result.status = StatusOf(result.reason);
     result.message = "the surface did not converge at the start geometry";
     result.coordinates = coordinates;
     return result;
   }
 
-  const bool internal = options.coordinates == CoordinateSystem::kRedundantInternal;
+  const bool internal = options.coordinates == Coordinates::kRedundantInternal;
+  const bool projectRigid = options.invariance == Invariance::kRigidBody;
   InternalCoordinates internals;
   if (internal) {
     std::string creationMessage;
     const Status created =
         InternalCoordinates::Create(atomicNumbers, coordinates, internals, creationMessage);
     if (created != Status::kOk) {
-      result.status = created;
-      result.reason = FailureReason::kUnsupportedRequest;
+      result.reason = Reason::kInvalidInput;
+      result.status = StatusOf(result.reason);
       result.message = creationMessage;
       result.coordinates = coordinates;
       return result;
@@ -785,13 +919,15 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   }
 
   if (!options.initialHessian.empty() && options.initialHessian.size() != dimension * dimension) {
-    result.status = Status::kInvalidArgument;
+    result.reason = Reason::kInvalidInput;
+    result.status = StatusOf(result.reason);
     result.message = "the initial Hessian is not 3N x 3N";
     result.coordinates = coordinates;
     return result;
   }
   if (!options.initialHessian.empty() && !AllFinite(options.initialHessian)) {
-    result.status = Status::kInvalidArgument;
+    result.reason = Reason::kInvalidInput;
+    result.status = StatusOf(result.reason);
     result.message = "the initial Hessian is not finite";
     result.coordinates = coordinates;
     return result;
@@ -804,16 +940,16 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         coordinates, Request::kEnergy | Request::kHessian, hessianPoint, hessianMessage);
     if (hessianStatus != Status::kOk || !HasRequest(hessianPoint.fulfilled, Request::kHessian) ||
         hessianPoint.hessian.size() != dimension * dimension) {
-      result.status = Status::kUnsupported;
-      result.reason = FailureReason::kUnsupportedRequest;
+      result.reason = Reason::kSurfaceError;
+      result.status = StatusOf(result.reason);
       result.message =
           "a transition-state search needs a start Hessian and the surface serves none";
       result.coordinates = coordinates;
       return result;
     }
     if (!AllFinite(hessianPoint.hessian)) {
-      result.status = Status::kSurfaceFailed;
-      result.reason = FailureReason::kSurfaceFailed;
+      result.reason = Reason::kSurfaceError;
+      result.status = StatusOf(result.reason);
       result.message = "the surface returned a non-finite start Hessian";
       result.coordinates = coordinates;
       return result;
@@ -830,13 +966,18 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                                                  : HessianSource::kModel);
   if (internal) {
     if (startHessian.empty()) {
-      hessian = ModelHessian(internals, atomicNumbers, coordinates);
+      hessian = options.modelHessian == ModelHessianKind::kUnit
+                    ? UnitModelHessian(internals)
+                    : ModelHessian(internals, atomicNumbers, coordinates);
     } else {
       std::string transformMessage;
       const Status transformed = InternalHessianFromCartesian(
           internals, coordinates, point.gradient, startHessian, hessian, transformMessage);
       if (transformed != Status::kOk) {
-        result.status = transformed;
+        result.reason = transformed == Status::kInvalidArgument
+                            ? Reason::kInvalidInput
+                            : Reason::kEigenFailure;
+        result.status = StatusOf(result.reason);
         result.message = transformMessage;
         result.coordinates = coordinates;
         return result;
@@ -956,25 +1097,28 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       std::string metricMessage;
       const Status metricStatus = internals.Metric(coordinates, startMetric, metricMessage);
       if (metricStatus != Status::kOk) {
-        result.status = metricStatus;
+        result.reason = metricStatus == Status::kInvalidArgument
+                            ? Reason::kInvalidInput
+                            : Reason::kEigenFailure;
+        result.status = StatusOf(result.reason);
         result.message = metricMessage;
         result.coordinates = coordinates;
         return result;
       }
       startEigen = Decompose(buildDelocalisedHessian(startMetric), startMetric.activeCount);
     } else {
-      startEigen = Decompose(projectCartesian(hessian), dimension);
+      startEigen = Decompose(projectRigid ? projectCartesian(hessian) : hessian, dimension);
     }
     if (startEigen.ok && startEigen.negative == 0) {
       result.status = Status::kInvalidArgument;
-      result.reason = FailureReason::kInvalidStart;
+      result.reason = Reason::kInvalidStart;
       result.message = "the start Hessian has no negative eigenvalue to follow";
       result.coordinates = coordinates;
       return result;
     }
     if (!startEigen.ok) {
       result.status = Status::kNotConverged;
-      result.reason = FailureReason::kEigenFailure;
+      result.reason = Reason::kEigenFailure;
       result.message = "the start Hessian's eigen-decomposition did not converge";
       result.coordinates = coordinates;
       return result;
@@ -991,7 +1135,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
 
   for (std::size_t iteration = 0; iteration <= options.maxIterations; ++iteration) {
     std::vector<double> projectedGradient(gradient.begin(), gradient.end());
-    {
+    if (projectRigid) {
       const RigidProjector projector(coordinates);
       projector.Project(projectedGradient);
     }
@@ -1008,36 +1152,42 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         std::string metricMessage;
         const Status metricStatus = internals.Metric(coordinates, saddleMetric, metricMessage);
         if (metricStatus != Status::kOk) {
-          result.status = metricStatus;
+          result.reason = metricStatus == Status::kInvalidArgument
+                              ? Reason::kInvalidInput
+                              : Reason::kEigenFailure;
+          result.status = StatusOf(result.reason);
           result.message = metricMessage;
           result.coordinates = coordinates;
           result.energy = energy;
+          result.gradient = gradient;
           return result;
         }
         haveSaddleMetric = true;
         saddleEigen = Decompose(buildDelocalisedHessian(saddleMetric), saddleMetric.activeCount);
       } else {
-        saddleEigen = Decompose(cartesianStepHessian(), dimension);
+        saddleEigen =
+            Decompose(projectRigid ? cartesianStepHessian() : hessian, dimension);
       }
       if (!saddleEigen->ok) {
         result.status = Status::kNotConverged;
-        result.reason = FailureReason::kEigenFailure;
+        result.reason = Reason::kEigenFailure;
         result.message = "the model Hessian's eigen-decomposition did not converge";
         result.coordinates = coordinates;
         result.energy = energy;
+        result.gradient = gradient;
         return result;
       }
       followedIndex =
           chooseFollowedMode(*saddleEigen, haveSaddleMetric ? &saddleMetric : nullptr);
     }
-    OptimizationStep row;
+    StepRecord row;
     row.energy = energy;
     row.maxForce = measurements.maxForce;
     row.rmsForce = measurements.rmsForce;
     row.maxStep = measurements.maxStep;
     row.rmsStep = measurements.rmsStep;
     row.trustRadius = trustRadius;
-    row.actualChange = previousEnergyChange;
+    row.actual = previousEnergyChange;
     row.fingerprint = fingerprint;
     row.hessianSource = source;
     if (saddle) {
@@ -1046,7 +1196,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     }
     result.trajectory.push_back(row);
 
-    if (Converged(measurements, options.profile, iteration > 0, previousEnergyChange) &&
+    if (Converged(measurements, criteria, iteration > 0, previousEnergyChange) &&
         (!saddle || (saddleEigen && saddleEigen->negative == 1))) {
       if (saddle) {
         // The gate: an exact Hessian at the point, with exactly one imaginary
@@ -1057,6 +1207,9 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         Status finalStatus =
             callEffective(coordinates, Request::kEnergy | Request::kHessian, finalPoint,
                           finalMessage);
+        if (finalStatus == Status::kUnsupported) {
+          ++result.notes.hessianRefusals;
+        }
         std::vector<double> finalHessian;
         if (finalStatus == Status::kOk && finalPoint.converged &&
             HasRequest(finalPoint.fulfilled, Request::kHessian) &&
@@ -1078,12 +1231,13 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
           }
         }
         if (finalHessian.empty()) {
-          result.status = Status::kSurfaceFailed;
-          result.reason = FailureReason::kSurfaceFailed;
+          result.reason = Reason::kSurfaceError;
+          result.status = StatusOf(result.reason);
           result.message =
               "the transition-state search could not obtain a final Hessian: " + finalMessage;
           result.coordinates = coordinates;
           result.energy = energy;
+          result.gradient = gradient;
           return result;
         }
         std::size_t negatives = 0;
@@ -1092,20 +1246,28 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
           std::string gateMessage;
           const Status metricStatus = internals.Metric(coordinates, finalMetric, gateMessage);
           if (metricStatus != Status::kOk) {
-            result.status = metricStatus;
+            result.reason = metricStatus == Status::kInvalidArgument
+                                ? Reason::kInvalidInput
+                                : Reason::kEigenFailure;
+            result.status = StatusOf(result.reason);
             result.message = gateMessage;
             result.coordinates = coordinates;
             result.energy = energy;
+            result.gradient = gradient;
             return result;
           }
           std::vector<double> internalFinal;
           const Status transformed = InternalHessianFromCartesian(
               internals, coordinates, gradient, finalHessian, internalFinal, gateMessage);
           if (transformed != Status::kOk) {
-            result.status = transformed;
+            result.reason = transformed == Status::kInvalidArgument
+                                ? Reason::kInvalidInput
+                                : Reason::kEigenFailure;
+            result.status = StatusOf(result.reason);
             result.message = gateMessage;
             result.coordinates = coordinates;
             result.energy = energy;
+            result.gradient = gradient;
             return result;
           }
           const std::size_t n = internals.PrimitiveCount();
@@ -1128,21 +1290,25 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
           const HessianEigen finalEigen = Decompose(hd, active);
           if (!finalEigen.ok) {
             result.status = Status::kNotConverged;
-            result.reason = FailureReason::kEigenFailure;
+            result.reason = Reason::kEigenFailure;
             result.message = "the final Hessian's eigen-decomposition did not converge";
             result.coordinates = coordinates;
             result.energy = energy;
+            result.gradient = gradient;
             return result;
           }
           negatives = finalEigen.negative;
         } else {
-          const HessianEigen finalEigen = Decompose(projectCartesian(finalHessian), dimension);
+          const std::vector<double> finalStepHessian =
+              projectRigid ? projectCartesian(finalHessian) : finalHessian;
+          const HessianEigen finalEigen = Decompose(finalStepHessian, dimension);
           if (!finalEigen.ok) {
             result.status = Status::kNotConverged;
-            result.reason = FailureReason::kEigenFailure;
+            result.reason = Reason::kEigenFailure;
             result.message = "the final Hessian's eigen-decomposition did not converge";
             result.coordinates = coordinates;
             result.energy = energy;
+            result.gradient = gradient;
             return result;
           }
           negatives = finalEigen.negative;
@@ -1156,20 +1322,23 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                         " imaginary modes; the saddle is higher than first order";
           result.coordinates = coordinates;
           result.energy = energy;
+          result.gradient = gradient;
           return result;
         }
       }
       result.status = Status::kOk;
       result.coordinates = coordinates;
       result.energy = energy;
+      result.gradient = gradient;
       return result;
     }
     if (iteration == options.maxIterations) {
       result.status = Status::kNotConverged;
-      result.reason = FailureReason::kStepLimit;
+      result.reason = Reason::kStepLimit;
       result.message = "the iteration budget was spent";
       result.coordinates = coordinates;
       result.energy = energy;
+      result.gradient = gradient;
       return result;
     }
 
@@ -1183,10 +1352,14 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       std::string metricMessage;
       const Status metricStatus = internals.Metric(coordinates, metric, metricMessage);
       if (metricStatus != Status::kOk) {
-        result.status = metricStatus;
+        result.reason = metricStatus == Status::kInvalidArgument
+                            ? Reason::kInvalidInput
+                            : Reason::kEigenFailure;
+        result.status = StatusOf(result.reason);
         result.message = metricMessage;
         result.coordinates = coordinates;
         result.energy = energy;
+        result.gradient = gradient;
         return result;
       }
       const std::size_t n = internals.PrimitiveCount();
@@ -1210,10 +1383,11 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       }
       if (!rfo.ok) {
         result.status = Status::kNotConverged;
-        result.reason = FailureReason::kEigenFailure;
+        result.reason = Reason::kEigenFailure;
         result.message = "the step's eigen-decomposition did not converge";
         result.coordinates = coordinates;
         result.energy = energy;
+        result.gradient = gradient;
         return result;
       }
       negative = rfo.negative;
@@ -1231,10 +1405,14 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       const Status backStatus =
           internals.BackTransform(coordinates, dq, backTransform, trial, text);
       if (backStatus != Status::kOk) {
-        result.status = backStatus;
+        result.reason = backStatus == Status::kInvalidArgument
+                            ? Reason::kInvalidInput
+                            : Reason::kEigenFailure;
+        result.status = StatusOf(result.reason);
         result.message = text;
         result.coordinates = coordinates;
         result.energy = energy;
+        result.gradient = gradient;
         return result;
       }
       for (std::size_t i = 0; i < dimension; ++i) {
@@ -1248,15 +1426,16 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       if (saddle) {
         rfo = SaddleStep(*saddleEigen, projectedGradient, dimension, trustRadius, followedIndex);
       } else {
-        const std::vector<double> hd = cartesianStepHessian();
+        const std::vector<double> hd = projectRigid ? cartesianStepHessian() : hessian;
         rfo = RestrictedStep(hd, projectedGradient, dimension, trustRadius);
       }
       if (!rfo.ok) {
         result.status = Status::kNotConverged;
-        result.reason = FailureReason::kEigenFailure;
+        result.reason = Reason::kEigenFailure;
         result.message = "the step's eigen-decomposition did not converge";
         result.coordinates = coordinates;
         result.energy = energy;
+        result.gradient = gradient;
         return result;
       }
       negative = rfo.negative;
@@ -1275,14 +1454,16 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                         trialPoint.gradient.size() == dimension;
 
     if (trialStatus == Status::kUnsupported) {
-      result.status = trialStatus;
-      result.reason = FailureReason::kUnsupportedRequest;
+      result.reason = trialStatus == Status::kInvalidArgument ? Reason::kInvalidInput
+                                                              : Reason::kSurfaceError;
+      result.status = StatusOf(result.reason);
       result.message = text;
       for (std::size_t i = 0; i < dimension; ++i) {
         coordinates[i] -= cartesianStep[i];
       }
       result.coordinates = coordinates;
       result.energy = energy;
+      result.gradient = gradient;
       return result;
     }
 
@@ -1292,58 +1473,69 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         coordinates[i] -= cartesianStep[i];
       }
       ++consecutiveRejections;
+      ++result.notes.rejectedSteps;
       result.trajectory.back().rejected = true;
-      result.trajectory.back().predictedChange = predicted;
+      result.trajectory.back().predicted = predicted;
       if (usable) {
-        result.trajectory.back().actualChange = trialPoint.energy - energy;
+        result.trajectory.back().actual = trialPoint.energy - energy;
       }
-      result.trajectory.back().backTransformIterations = backTransform.iterations;
+      result.trajectory.back().backTransformIterations =
+          static_cast<std::uint32_t>(backTransform.iterations);
       result.trajectory.back().backTransformResidual = backTransform.projectedResidual;
       result.trajectory.back().backTransformFallback = backTransform.fellBackToFirstOrder;
       result.trajectory.back().followedMode = followedIndex;
       trustRadius = std::max(0.5 * trustRadius, 1e-4);
       if (consecutiveRejections >= 3 || trustRadius <= 1e-4) {
         if (!usable) {
-          result.status = Status::kSurfaceFailed;
-          result.reason = FailureReason::kSurfaceFailed;
+          result.reason = Reason::kSurfaceError;
+          result.status = StatusOf(result.reason);
           result.message = text;
         } else {
-          result.status = Status::kSurfaceFailed;
-          result.reason = FailureReason::kSurfaceNotConverged;
+          result.reason = Reason::kSurfaceNotConverged;
+          result.status = StatusOf(result.reason);
           result.message = "the surface did not converge at three successive retries";
         }
         result.coordinates = coordinates;
         result.energy = energy;
+        result.gradient = gradient;
         return result;
       }
       continue;
     }
 
     const double actual = trialPoint.energy - energy;
+    const double noise = options.energyNoise * std::max(1.0, std::abs(energy));
+    const bool gradientOnly = std::abs(predicted) < noise;
+    if (gradientOnly) {
+      ++result.notes.gradientOnlySteps;
+      result.trajectory.back().gradientOnly = true;
+    }
     const double ratio = std::abs(predicted) > 1e-14 ? actual / predicted : 1.0;
-    if (!saddle && actual > 1e-9 && ratio < 0.0) {
+    if (!saddle && !gradientOnly && actual > 1e-9 && ratio < 0.0) {
       for (std::size_t i = 0; i < dimension; ++i) {
         coordinates[i] -= cartesianStep[i];
       }
       ++consecutiveRejections;
+      ++result.notes.rejectedSteps;
       result.trajectory.back().rejected = true;
-      result.trajectory.back().predictedChange = predicted;
-      result.trajectory.back().actualChange = actual;
-      result.trajectory.back().backTransformIterations = backTransform.iterations;
+      result.trajectory.back().predicted = predicted;
+      result.trajectory.back().actual = actual;
+      result.trajectory.back().backTransformIterations =
+          static_cast<std::uint32_t>(backTransform.iterations);
       result.trajectory.back().backTransformResidual = backTransform.projectedResidual;
       result.trajectory.back().backTransformFallback = backTransform.fellBackToFirstOrder;
       result.trajectory.back().followedMode = followedIndex;
-      trustRadius = std::max(0.25 * stepNorm, 1e-4);
-      if (consecutiveRejections >= 3 || trustRadius <= 1e-4) {
+      trustRadius = std::max(0.25 * stepNorm, options.minTrustRadius);
+      if (consecutiveRejections >= 3 || trustRadius <= options.minTrustRadius) {
         std::string diagnosis;
         const bool consistent = DirectionalCheck(surface, coordinates, gradient, cartesianStep,
-                                                 result.surfaceCalls, diagnosis);
-        result.status = consistent ? Status::kNotConverged : Status::kSurfaceFailed;
-        result.reason = consistent ? FailureReason::kTrustCollapse
-                                   : FailureReason::kSurfaceGradientInconsistent;
+                                                 result.surfaceCalls, result.directional, diagnosis);
+        result.reason = consistent ? Reason::kTrustCollapse : Reason::kGradientInconsistent;
+        result.status = StatusOf(result.reason);
         result.message = diagnosis.empty() ? "the trust radius reached its floor" : diagnosis;
         result.coordinates = coordinates;
         result.energy = energy;
+        result.gradient = gradient;
         return result;
       }
       continue;
@@ -1366,10 +1558,14 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         metricStatus = internals.Metric(coordinates, newMetric, metricMessage);
       }
       if (metricStatus != Status::kOk) {
-        result.status = metricStatus;
+        result.reason = metricStatus == Status::kInvalidArgument
+                            ? Reason::kInvalidInput
+                            : Reason::kEigenFailure;
+        result.status = StatusOf(result.reason);
         result.message = metricMessage;
         result.coordinates = coordinates;
         result.energy = energy;
+        result.gradient = gradient;
         return result;
       }
       const std::vector<double> oldGradient = internals.ToInternalGradient(oldMetric, gradient);
@@ -1392,25 +1588,32 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     }
     source = HessianSource::kModel;
 
-    if (saddle) {
-      if (ratio > 0.5 && ratio < 2.0 && stepNorm > 0.8 * trustRadius) {
-        trustRadius = std::min(1.5 * trustRadius, 0.5);
-      } else if (!(ratio > 0.25 && ratio < 4.0)) {
-        trustRadius = std::max(0.5 * stepNorm, 1e-3);
+    if (!gradientOnly) {
+      if (saddle) {
+        if (ratio > 0.5 && ratio < 2.0 && stepNorm > 0.8 * trustRadius) {
+          trustRadius = std::min(1.5 * trustRadius, options.maxTrustRadius);
+        } else if (!(ratio > 0.25 && ratio < 4.0)) {
+          trustRadius = std::max(0.5 * stepNorm, options.minTrustRadius);
+        }
+      } else if (ratio > 0.75 && stepNorm > 0.8 * trustRadius) {
+        trustRadius = std::min(2.0 * trustRadius, options.maxTrustRadius);
+      } else if (ratio < 0.25) {
+        trustRadius = std::max(0.25 * stepNorm, options.minTrustRadius);
       }
-    } else if (ratio > 0.75 && stepNorm > 0.8 * trustRadius) {
-      trustRadius = std::min(2.0 * trustRadius, 1.0);
-    } else if (ratio < 0.25) {
-      trustRadius = std::max(0.25 * stepNorm, 1e-3);
     }
     if (backTransform.fellBackToFirstOrder) {
-      trustRadius = std::max(0.5 * trustRadius, 1e-4);
+      trustRadius = std::max(0.5 * trustRadius, options.minTrustRadius);
+      ++result.notes.backTransformFallbacks;
+    }
+    if (updateSkipped) {
+      ++result.notes.skippedUpdates;
     }
     consecutiveRejections = 0;
-    result.trajectory.back().predictedChange = predicted;
-    result.trajectory.back().actualChange = actual;
+    result.trajectory.back().predicted = predicted;
+    result.trajectory.back().actual = actual;
     result.trajectory.back().updateSkipped = updateSkipped;
-    result.trajectory.back().backTransformIterations = backTransform.iterations;
+    result.trajectory.back().backTransformIterations =
+          static_cast<std::uint32_t>(backTransform.iterations);
     result.trajectory.back().backTransformResidual = backTransform.projectedResidual;
     result.trajectory.back().backTransformFallback = backTransform.fellBackToFirstOrder;
     result.trajectory.back().negativeEigenvalues = negative;
@@ -1423,10 +1626,11 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   }
 
   result.status = Status::kNotConverged;
-  result.reason = FailureReason::kStepLimit;
+  result.reason = Reason::kStepLimit;
   result.message = "the iteration budget was spent";
   result.coordinates = coordinates;
   result.energy = energy;
+  result.gradient = gradient;
   return result;
 }
 

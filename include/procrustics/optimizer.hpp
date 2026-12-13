@@ -11,22 +11,27 @@
 #include "procrustics/surface.hpp"
 
 /// \file
-/// Geometry optimisation: the minimiser, its convergence profiles and its
-/// result records.
+/// Geometry optimisation: the public vocabulary of v1 - coordinates, profiles,
+/// invariance, reasons and records - and the entry point.
 /// \ingroup procrustics-optimizer
 
 namespace procrustics {
 
-/// The coordinate system the minimiser steps in.
+/// The coordinate system the optimiser steps in.
 /// \ingroup procrustics-optimizer
-enum class CoordinateSystem : std::uint8_t {
-  /// Cartesian steps with the rigid-body motions projected out.
-  kCartesian = 0,
-  /// Delocalised redundant internal coordinates (the design's default for
-  /// molecules).
+enum class Coordinates : std::uint8_t {
+  /// Translation-rotation internal coordinates. The v1 default; not served by
+  /// this release yet (refused with Status::kUnsupported), and the default
+  /// flips to it when it lands.
+  kTric = 0,
+  /// Delocalised redundant internal coordinates: the always-available default
+  /// until kTric lands.
   kRedundantInternal = 1,
-  /// Translation-rotation internal coordinates; not served yet.
-  kTric = 2,
+  /// Cartesian steps with the rigid-body motions projected out.
+  kCartesian = 2,
+  /// Cartesian L-BFGS with the Liu-Nocedal scaling; refused with
+  /// Status::kUnsupported by this release.
+  kCartesianLbfgs = 3,
 };
 
 /// What the optimiser is looking for.
@@ -41,6 +46,16 @@ enum class Target : std::uint8_t {
   kTransitionState = 1,
 };
 
+/// A convergence profile name. The bars themselves are CriteriaFor's.
+/// \ingroup procrustics-optimizer
+enum class Profile : std::uint8_t {
+  kLoose = 0, ///< Gaussian's loose set; its |dE| bar is 2.5e-5 (Gaussian's set has none).
+  kDefault = 1, ///< The Gaussian-default bars.
+  kTight = 2, ///< The library's default: an optimisation is nearly always followed by a frequency run.
+  kVeryTight = 3, ///< The tightest of the named sets.
+  kCustom = 4, ///< Read from OptimizerOptions::custom; never valid as a bare name.
+};
+
 /// A convergence profile: the bars that end an optimisation.
 ///
 /// Forces are measured on the rigid-body-projected Cartesian gradient, steps
@@ -49,61 +64,111 @@ enum class Target : std::uint8_t {
 /// even when the step and energy tests have not passed, so a converged
 /// optimisation does not take an extra step because the last one was large.
 /// \ingroup procrustics-optimizer
-struct OptimizationProfile {
-  /// Largest component of the projected Cartesian gradient, Eh/Bohr.
-  double maxForce = 0.0;
-  /// Root-mean-square of the projected Cartesian gradient, Eh/Bohr.
-  double rmsForce = 0.0;
-  /// Largest Cartesian step component, Bohr.
-  double maxStep = 0.0;
-  /// Root-mean-square Cartesian step, Bohr.
-  double rmsStep = 0.0;
-  /// Absolute energy change of the last step, Hartree.
-  double energyChange = 0.0;
+struct Criteria {
+  double maxForce = 0.0; ///< Largest component of the projected Cartesian gradient, Eh/Bohr.
+  double rmsForce = 0.0; ///< Root-mean-square of the projected Cartesian gradient, Eh/Bohr.
+  double maxStep = 0.0; ///< Largest Cartesian step component, Bohr.
+  double rmsStep = 0.0; ///< Root-mean-square Cartesian step, Bohr.
+  double energyChange = 0.0; ///< Absolute energy change of the last step, Hartree.
 };
 
-/// The normal profile: Gaussian's `Tight` bars. The middle of the three
-/// profiles the consumer offers (loose, normal, tight); not the library's
-/// default, which is the tight profile.
-/// \returns The normal profile.
+/// The bars of a named profile, in Eh/Bohr, Bohr and Eh.
+///
+/// | Profile | max F | RMS F | max step | RMS step | abs dE |
+/// | --- | --- | --- | --- | --- | --- |
+/// | kLoose | 2.5e-3 | 1.7e-3 | 1.0e-2 | 6.7e-3 | 2.5e-5 |
+/// | kDefault | 4.5e-4 | 3.0e-4 | 1.8e-3 | 1.2e-3 | 1e-6 |
+/// | kTight | 1.5e-5 | 1.0e-5 | 6.0e-5 | 4.0e-5 | 1e-8 |
+/// | kVeryTight | 2.0e-6 | 1.0e-6 | 6.0e-6 | 4.0e-6 | 1e-10 |
+///
+/// \param profile The profile; kCustom returns zero bars, because the caller's
+/// bars live in OptimizerOptions::custom and never in a name.
+/// \returns The bars.
 /// \ingroup procrustics-optimizer
-OptimizationProfile NormalProfile() noexcept;
+Criteria CriteriaFor(Profile profile) noexcept;
 
-/// The tight profile: Gaussian's `VeryTight` bars. The library's default
-/// (OptimizerOptions::profile), because an optimisation is nearly always
-/// followed by a frequency run and the harmonic projection needs a
-/// stationary point.
-/// \returns The tight profile.
+/// Whether the surface is invariant under rigid-body motions.
 /// \ingroup procrustics-optimizer
-OptimizationProfile TightProfile() noexcept;
+enum class Invariance : std::uint8_t {
+  /// The energy and gradients are unchanged by translation and rotation (a
+  /// molecule in free space): the projection is applied.
+  kRigidBody = 0,
+  /// The surface is not invariant (a model function of the coordinates as
+  /// given): the projection is not applied, which only Cartesian steps allow.
+  kNone = 1,
+};
 
-/// Why an optimisation ended without converging.
+/// Which model Hessian a minimisation starts from.
 /// \ingroup procrustics-optimizer
-enum class FailureReason : std::uint8_t {
-  /// Converged; no failure.
-  kNone = 0,
-  /// The iteration budget was spent.
-  kStepLimit,
-  /// The trust radius reached its floor with a surface whose gradient a
-  /// finite-difference check finds consistent: the model cannot proceed.
-  kTrustCollapse,
-  /// The step kept failing near the floor and a central difference of the
-  /// energy along the step disagrees with the gradient: the surface is the
-  /// problem, not the model.
-  kSurfaceGradientInconsistent,
-  /// The surface refused to converge at the geometries the optimiser needed.
-  kSurfaceNotConverged,
-  /// The surface failed outright.
-  kSurfaceFailed,
-  /// The surface did not produce the gradient the optimiser asked for.
-  kUnsupportedRequest,
-  /// The start point cannot support the requested search: a transition-state
-  /// search needs a negative curvature to follow, and this start has none.
-  kInvalidStart,
-  /// A step's eigen-decomposition did not converge on finite inputs: the QL
-  /// iteration spent its budget, which finite data cannot do without an
-  /// overflow, so this is the library's own numerical failure.
-  kEigenFailure,
+enum class ModelHessianKind : std::uint8_t {
+  kLindh = 0, ///< The Lindh 1995 model rows over the primitive set.
+  kUnit = 1, ///< Identity-like model: bond 0.5, angle 0.2, dihedral 0.1, others 0.05.
+};
+
+/// The failure reason: the coarse Status class, a Reason and a stable id.
+///
+/// Values are never renumbered or reused; new ones are appended. The id is
+/// `procrustics.v\<major>.\<area>.\<name>` and is never renamed within a major
+/// version. kReasonTableVersion pins the table: a change fails the table test
+/// unless the version is bumped in the same change.
+/// \ingroup procrustics-optimizer
+enum class Reason : std::uint16_t {
+  kNone = 0, ///< Converged; no failure.
+  kStepLimit = 1, ///< The iteration budget was spent.
+  kTrustCollapse = 2, ///< The trust radius reached its floor with a consistent gradient.
+  kGradientInconsistent = 3, ///< The gradient disagrees with a central difference of the energy.
+  kSurfaceNotConverged = 4, ///< The surface did not converge at successive trial points.
+  kSurfaceError = 5, ///< The surface failed, or did not produce what it promised.
+  kStartNotConverged = 6, ///< The surface did not converge at the start geometry.
+  kConstraintDependent = 7, ///< The constraint set is linearly dependent.
+  kConstraintInfeasible = 8, ///< The constraints cannot be met from this geometry.
+  kConstraintDegenerate = 9, ///< A constraint is undefined at this geometry.
+  kSymmetryInconsistent = 10, ///< The caller's operations and the geometry disagree.
+  kNonInvariantInternals = 11, ///< Internal coordinates were asked for on a non-invariant surface.
+  kTransitionStateUnsupported = 12, ///< Not emitted by v1, which serves transition states.
+  kConstraintsUnsupported = 13, ///< Constraints were passed to a path that masks instead.
+  kInvalidInput = 14, ///< Sizes, atoms or options are inconsistent.
+  kInvalidStart = 15, ///< The start point cannot support the search (no curvature to follow).
+  kEigenFailure = 16, ///< A step's eigen-decomposition did not converge on finite inputs.
+};
+
+/// The stable id of a reason: procrustics.v1.\<area>.\<name>, or an empty string
+/// for kNone.
+/// \param reason The reason.
+/// \returns The id; never null.
+/// \ingroup procrustics-optimizer
+[[nodiscard]] const char* ReasonId(Reason reason) noexcept;
+
+/// The table version the ids belong to.
+/// \ingroup procrustics-optimizer
+inline constexpr std::uint32_t kReasonTableVersion = 1;
+
+/// The Status class a reason reports.
+/// \param reason The reason.
+/// \returns The coarse status.
+/// \ingroup procrustics-optimizer
+[[nodiscard]] Status StatusOf(Reason reason) noexcept;
+
+/// The two-energy directional check's numbers, filled on the failure path.
+/// \ingroup procrustics-optimizer
+struct DirectionalTest {
+  double analytic = 0.0; ///< g . p, Eh/Bohr.
+  double centralDifference = 0.0; ///< The central difference of the energy along p, Eh/Bohr.
+  double step = 1e-3; ///< The displacement used, Bohr.
+  bool consistent = false; ///< Whether the two agree.
+};
+
+/// Non-fatal events counted in the record; never a Reason. Counters a release
+/// does not yet drive stay zero.
+/// \ingroup procrustics-optimizer
+struct Notes {
+  std::uint32_t backTransformFallbacks = 0; ///< Steps that fell back to first order.
+  std::uint32_t rejectedSteps = 0; ///< Trial points rejected by the ratio test.
+  std::uint32_t skippedUpdates = 0; ///< Hessian updates skipped by the curvature test.
+  std::uint32_t gradientOnlySteps = 0; ///< Steps judged below the energy-noise floor.
+  std::uint32_t hessianRefusals = 0; ///< Hessian requests the surface refused by name.
+  std::uint32_t coordinateRebuilds = 0; ///< Coordinate-set rebuilds.
+  std::uint32_t symmetryCorrectionsAbove1e6 = 0; ///< Steps a symmetry projection moved above 1e-6.
 };
 
 /// One row per point the optimiser evaluated and stepped from.
@@ -115,72 +180,46 @@ enum class FailureReason : std::uint8_t {
 /// point at a smaller trust radius. The back-transformation fields say how the
 /// step was realised in Cartesian coordinates.
 /// \ingroup procrustics-optimizer
-struct OptimizationStep {
-  /// Energy at the point, Hartree.
-  double energy = 0.0;
-  /// Largest projected Cartesian gradient component, Eh/Bohr.
-  double maxForce = 0.0;
-  /// Root-mean-square projected Cartesian gradient, Eh/Bohr.
-  double rmsForce = 0.0;
-  /// Largest Cartesian step component of the last accepted step, Bohr.
-  double maxStep = 0.0;
-  /// Root-mean-square Cartesian step of the last accepted step, Bohr.
-  double rmsStep = 0.0;
-  /// The trust radius at the point, in the step coordinate's norm.
-  double trustRadius = 0.0;
-  /// The energy change the model predicted for the step taken from this
-  /// point, Hartree.
-  double predictedChange = 0.0;
-  /// The energy change the step taken from this point produced, Hartree; on a
-  /// rejected attempt, the trial's change.
-  double actualChange = 0.0;
-  /// Whether the step taken from this point was rejected and retaken at a
-  /// smaller trust radius; predictedChange and actualChange then describe the
-  /// rejected trial.
-  bool rejected = false;
-  /// Whether the Hessian update was skipped (the curvature pair failed the
-  /// positivity test).
-  bool updateSkipped = false;
-  /// Internal steps: the back-transformation's iterations.
-  std::size_t backTransformIterations = 0;
-  /// Internal steps: the projected residual the back-transformation reached.
-  double backTransformResidual = 0.0;
-  /// Internal steps: whether the back-transformation fell back to its first
-  /// order step.
-  bool backTransformFallback = false;
-  /// The surface's own identifier for the point, copied from the evaluation.
-  std::uint64_t fingerprint = 0;
-  /// Where the Hessian used at this point came from.
-  HessianSource hessianSource = HessianSource::kModel;
-  /// Negative eigenvalues of the model Hessian in the step basis.
-  std::size_t negativeEigenvalues = 0;
-  /// Transition-state searches: the ascending-eigenvalue index of the mode
-  /// the step climbed; unused for minimisation.
-  std::size_t followedMode = 0;
+struct StepRecord {
+  double energy = 0.0; ///< Energy at the point, Hartree.
+  double maxForce = 0.0; ///< Largest projected Cartesian gradient component, Eh/Bohr.
+  double rmsForce = 0.0; ///< Root-mean-square projected Cartesian gradient, Eh/Bohr.
+  double maxStep = 0.0; ///< Largest Cartesian step component of the last accepted step, Bohr.
+  double rmsStep = 0.0; ///< Root-mean-square Cartesian step of the last accepted step, Bohr.
+  double trustRadius = 0.0; ///< The trust radius at the point, in the step coordinate's norm.
+  double predicted = 0.0; ///< The energy change the model predicted for the step, Hartree.
+  double actual = 0.0; ///< The energy change the step produced, Hartree; on a rejected
+                        ///< attempt, the trial's change.
+  double constraintResidual = 0.0; ///< The largest constraint residual; 0 without constraints.
+  double symmetryCorrection = 0.0; ///< The largest correction the symmetry projection made.
+  bool rejected = false; ///< The step taken from this point was rejected and retaken.
+  bool updateSkipped = false; ///< The Hessian update was skipped (the curvature pair failed).
+  bool gradientOnly = false; ///< The ratio test was skipped below the energy-noise floor.
+  bool backTransformFallback = false; ///< The back-transformation fell back to first order.
+  std::uint32_t backTransformIterations = 0; ///< The back-transformation's iterations.
+  double backTransformResidual = 0.0; ///< The projected residual the back-transformation reached.
+  std::uint32_t rank = 0; ///< The step basis's rank, where a metric defines one.
+  std::uint64_t fingerprint = 0; ///< The surface's own identifier for the point.
+  HessianSource hessianSource = HessianSource::kModel; ///< Where the Hessian used here came from.
+  std::size_t negativeEigenvalues = 0; ///< Negative eigenvalues of the model Hessian.
+  std::size_t followedMode = 0; ///< Transition-state searches: the mode the step climbed.
 };
 
 /// The outcome of one optimisation. A failure is a value with a reason and a
 /// message, not an exception: the history is the diagnosis.
 /// \ingroup procrustics-optimizer
 struct OptimizationResult {
-  /// Status::kOk when converged; kNotConverged (step limit, trust collapse)
-  /// or kSurfaceFailed (the surface's own failure) otherwise; kInvalidArgument
-  /// and kUnsupported for a refused call.
-  Status status = Status::kOk;
-  /// The failure reason; kNone when converged.
-  FailureReason reason = FailureReason::kNone;
-  /// A human-readable explanation on a non-ok status.
-  std::string message;
-  /// The final coordinates, in the caller's atom order.
-  std::vector<double> coordinates;
-  /// Energy at the final point, Hartree.
-  double energy = 0.0;
-  /// Every step the optimiser took, accepted and rejected, in order.
-  std::vector<OptimizationStep> trajectory;
+  Status status = Status::kOk; ///< The coarse class; StatusOf(reason) when a reason is set.
+  Reason reason = Reason::kNone; ///< Why the run ended; kNone when converged.
+  std::string message; ///< A human-readable explanation on a non-ok status.
+  std::vector<double> coordinates; ///< The final coordinates, in the caller's atom order.
+  double energy = 0.0; ///< Energy at the final point, Hartree.
+  std::vector<double> gradient; ///< The gradient at the final point, where the surface gave one.
+  std::vector<double> constraintForces; ///< The Lagrange multiplier of each constraint; empty without.
+  std::vector<StepRecord> trajectory; ///< Every step, accepted and rejected, in order.
+  DirectionalTest directional; ///< Filled on the failure path only.
+  Notes notes; ///< The non-fatal event counters.
   /// The counted cost: every Surface::Evaluate call on the caller's surface.
-  /// A transition-state search that differentiates its own start Hessian
-  /// calls the surface far more often than it steps, and those inner
-  /// gradient evaluations are part of the count.
   std::size_t surfaceCalls = 0;
 };
 
@@ -188,18 +227,33 @@ struct OptimizationResult {
 /// \ingroup procrustics-optimizer
 struct OptimizerOptions {
   /// The coordinate system to step in.
-  CoordinateSystem coordinates = CoordinateSystem::kRedundantInternal;
+  Coordinates coordinates = Coordinates::kRedundantInternal;
   /// The stationary point to find.
   Target target = Target::kMinimum;
-  /// The convergence bars.
-  OptimizationProfile profile = TightProfile();
+  /// The convergence profile; kCustom reads custom.
+  Profile profile = Profile::kTight;
+  /// The bars read when profile is kCustom.
+  Criteria custom{};
+  /// Whether the surface is invariant under rigid-body motions.
+  Invariance invariance = Invariance::kRigidBody;
+  /// Which model Hessian a minimisation starts from when the caller supplies none.
+  ModelHessianKind modelHessian = ModelHessianKind::kLindh;
+  /// An initial Cartesian Hessian, 3N x 3N row-major in Eh/Bohr^2; empty
+  /// means the model Hessian (or the identity in Cartesian steps).
+  std::vector<double> initialHessian;
   /// The iteration budget.
   std::size_t maxIterations = 200;
   /// The initial trust radius, in the step coordinate's norm.
   double trustRadius = 0.3;
-  /// An initial Cartesian Hessian, 3N x 3N row-major in Eh/Bohr^2; empty
-  /// means the internal model Hessian (or the identity in Cartesian steps).
-  std::vector<double> initialHessian;
+  /// The largest trust radius the rules may grow to.
+  double maxTrustRadius = 1.0;
+  /// The smallest trust radius the rules may shrink to.
+  double minTrustRadius = 1e-3;
+  /// The relative energy-noise floor: below energyNoise * max(1, |E|) of
+  /// predicted change, the ratio test is skipped (a gradient-only step).
+  double energyNoise = 1e-12;
+  /// L-BFGS's memory; read only when the coordinates ask for it.
+  std::size_t lbfgsMemory = 20;
 };
 
 /// Minimises a surface from a start geometry.

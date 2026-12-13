@@ -98,6 +98,24 @@ class SignFlippedSurface final : public Surface {
   Surface& inner_;
 };
 
+/// A Surface that refuses every Hessian request by name.
+class HessianRefusingSurface final : public Surface {
+ public:
+  explicit HessianRefusingSurface(Surface& inner) : inner_(inner) {}
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    if (HasRequest(request, Request::kHessian)) {
+      message = "this surface serves no second derivatives";
+      return Status::kUnsupported;
+    }
+    return inner_.Evaluate(coordinates, request, point, message);
+  }
+
+ private:
+  Surface& inner_;
+};
+
 /// A Surface whose Hessian answers are never converged. The numbers are the
 /// inner surface's; the flag says its own contract forbids using them.
 class UnconvergedHessianSurface final : public Surface {
@@ -335,18 +353,91 @@ double LargestForce(std::span<const double> gradient) {
 }
 
 TEST(Optimizer, ProfilesCarryTheDesignBars) {
-  const OptimizationProfile normal = NormalProfile();
+  const Criteria loose = CriteriaFor(Profile::kLoose);
+  EXPECT_DOUBLE_EQ(loose.maxForce, 2.5e-3);
+  EXPECT_DOUBLE_EQ(loose.rmsForce, 1.7e-3);
+  EXPECT_DOUBLE_EQ(loose.maxStep, 1.0e-2);
+  EXPECT_DOUBLE_EQ(loose.rmsStep, 6.7e-3);
+  EXPECT_DOUBLE_EQ(loose.energyChange, 2.5e-5);
+  const Criteria normal = CriteriaFor(Profile::kDefault);
   EXPECT_DOUBLE_EQ(normal.maxForce, 4.5e-4);
   EXPECT_DOUBLE_EQ(normal.rmsForce, 3.0e-4);
   EXPECT_DOUBLE_EQ(normal.maxStep, 1.8e-3);
   EXPECT_DOUBLE_EQ(normal.rmsStep, 1.2e-3);
   EXPECT_DOUBLE_EQ(normal.energyChange, 1e-6);
-  const OptimizationProfile tight = TightProfile();
+  const Criteria tight = CriteriaFor(Profile::kTight);
   EXPECT_DOUBLE_EQ(tight.maxForce, 1.5e-5);
   EXPECT_DOUBLE_EQ(tight.rmsForce, 1.0e-5);
   EXPECT_DOUBLE_EQ(tight.maxStep, 6.0e-5);
   EXPECT_DOUBLE_EQ(tight.rmsStep, 4.0e-5);
   EXPECT_DOUBLE_EQ(tight.energyChange, 1e-8);
+  const Criteria veryTight = CriteriaFor(Profile::kVeryTight);
+  EXPECT_DOUBLE_EQ(veryTight.maxForce, 2.0e-6);
+  EXPECT_DOUBLE_EQ(veryTight.rmsForce, 1.0e-6);
+  EXPECT_DOUBLE_EQ(veryTight.maxStep, 6.0e-6);
+  EXPECT_DOUBLE_EQ(veryTight.rmsStep, 4.0e-6);
+  EXPECT_DOUBLE_EQ(veryTight.energyChange, 1e-10);
+  EXPECT_DOUBLE_EQ(CriteriaFor(Profile::kCustom).maxForce, 0.0);
+}
+
+TEST(Optimizer, TheReasonTableIsPinned) {
+  // F1: the full table, its ids and its version. A change that renumbers or
+  // renames an id fails here unless kReasonTableVersion is bumped with it.
+  EXPECT_EQ(kReasonTableVersion, 1U);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kNone), 0);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kStepLimit), 1);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kTrustCollapse), 2);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kGradientInconsistent), 3);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kSurfaceNotConverged), 4);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kSurfaceError), 5);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kStartNotConverged), 6);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kConstraintDependent), 7);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kConstraintInfeasible), 8);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kConstraintDegenerate), 9);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kSymmetryInconsistent), 10);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kNonInvariantInternals), 11);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kTransitionStateUnsupported), 12);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kConstraintsUnsupported), 13);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kInvalidInput), 14);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kInvalidStart), 15);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kEigenFailure), 16);
+  EXPECT_STREQ(ReasonId(Reason::kNone), "");
+  EXPECT_STREQ(ReasonId(Reason::kStepLimit), "procrustics.v1.minimize.step-limit");
+  EXPECT_STREQ(ReasonId(Reason::kTrustCollapse), "procrustics.v1.minimize.trust-collapse");
+  EXPECT_STREQ(ReasonId(Reason::kGradientInconsistent),
+               "procrustics.v1.surface.gradient-inconsistent");
+  EXPECT_STREQ(ReasonId(Reason::kSurfaceNotConverged), "procrustics.v1.surface.not-converged");
+  EXPECT_STREQ(ReasonId(Reason::kSurfaceError), "procrustics.v1.surface.error");
+  EXPECT_STREQ(ReasonId(Reason::kStartNotConverged), "procrustics.v1.surface.start-not-converged");
+  EXPECT_STREQ(ReasonId(Reason::kConstraintDependent), "procrustics.v1.constraint.dependent");
+  EXPECT_STREQ(ReasonId(Reason::kConstraintInfeasible), "procrustics.v1.constraint.infeasible");
+  EXPECT_STREQ(ReasonId(Reason::kConstraintDegenerate), "procrustics.v1.constraint.degenerate");
+  EXPECT_STREQ(ReasonId(Reason::kSymmetryInconsistent), "procrustics.v1.symmetry.inconsistent");
+  EXPECT_STREQ(ReasonId(Reason::kNonInvariantInternals),
+               "procrustics.v1.coordinates.non-invariant");
+  EXPECT_STREQ(ReasonId(Reason::kTransitionStateUnsupported),
+               "procrustics.v1.target.transition-state");
+  EXPECT_STREQ(ReasonId(Reason::kConstraintsUnsupported), "procrustics.v1.lbfgs.constraints");
+  EXPECT_STREQ(ReasonId(Reason::kInvalidInput), "procrustics.v1.input.invalid");
+  EXPECT_STREQ(ReasonId(Reason::kInvalidStart), "procrustics.v1.minimize.invalid-start");
+  EXPECT_STREQ(ReasonId(Reason::kEigenFailure), "procrustics.v1.minimize.eigen-failure");
+  EXPECT_EQ(StatusOf(Reason::kNone), Status::kOk);
+  EXPECT_EQ(StatusOf(Reason::kStepLimit), Status::kNotConverged);
+  EXPECT_EQ(StatusOf(Reason::kTrustCollapse), Status::kNotConverged);
+  EXPECT_EQ(StatusOf(Reason::kEigenFailure), Status::kNotConverged);
+  EXPECT_EQ(StatusOf(Reason::kGradientInconsistent), Status::kSurfaceFailed);
+  EXPECT_EQ(StatusOf(Reason::kSurfaceNotConverged), Status::kSurfaceFailed);
+  EXPECT_EQ(StatusOf(Reason::kSurfaceError), Status::kSurfaceFailed);
+  EXPECT_EQ(StatusOf(Reason::kStartNotConverged), Status::kSurfaceFailed);
+  EXPECT_EQ(StatusOf(Reason::kConstraintDependent), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kConstraintInfeasible), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kConstraintDegenerate), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kSymmetryInconsistent), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kNonInvariantInternals), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kInvalidInput), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kInvalidStart), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kTransitionStateUnsupported), Status::kUnsupported);
+  EXPECT_EQ(StatusOf(Reason::kConstraintsUnsupported), Status::kUnsupported);
 }
 
 TEST(Optimizer, MinimisesTheRosenbrockBonds) {
@@ -362,7 +453,7 @@ TEST(Optimizer, MinimisesTheRosenbrockBonds) {
   const std::vector<int> atomicNumbers = {6, 6, 6};
   const std::vector<double> start = ThreeAtomGeometry(0.8, 0.7);
   OptimizerOptions options;
-  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.coordinates = Coordinates::kRedundantInternal;
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
   ASSERT_EQ(result.status, Status::kOk)
       << result.message << "; final max force " << result.trajectory.back().maxForce
@@ -384,7 +475,7 @@ TEST(Optimizer, MinimisesTheMorseTriatomic) {
     value *= 1.1;  // a uniformly stretched start
   }
   OptimizerOptions options;
-  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.coordinates = Coordinates::kRedundantInternal;
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
   ASSERT_EQ(result.status, Status::kOk) << result.message;
   EXPECT_NEAR(result.energy, morse.MinimumEnergy(), 1e-8);
@@ -401,7 +492,7 @@ TEST(Optimizer, MinimisesTheMorseTriatomicFromAnAnalyticHessian) {
     value *= 1.1;
   }
   OptimizerOptions options;
-  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.coordinates = Coordinates::kRedundantInternal;
   options.initialHessian = StartHessian(surface, start);
   ASSERT_EQ(options.initialHessian.size(), 81U);
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
@@ -418,7 +509,7 @@ TEST(Optimizer, MinimisesTheLennardJonesClusters) {
     ModelAdapter surface(cluster, cluster.Dimension());
     const std::vector<int> atomicNumbers(cluster.AtomCount(), 6);
     OptimizerOptions options;
-    options.coordinates = CoordinateSystem::kCartesian;
+    options.coordinates = Coordinates::kCartesian;
     options.maxIterations = 2000;
     options.initialHessian = StartHessian(surface, cluster.Positions());
     const OptimizationResult result =
@@ -433,7 +524,7 @@ TEST(Optimizer, MinimisesTheLennardJonesClusters) {
     ModelAdapter surface(cluster, cluster.Dimension());
     const std::vector<int> atomicNumbers(cluster.AtomCount(), 6);
     OptimizerOptions options;
-    options.coordinates = CoordinateSystem::kCartesian;
+    options.coordinates = Coordinates::kCartesian;
     options.maxIterations = 2000;
     options.initialHessian = StartHessian(surface, cluster.Positions());
     const OptimizationResult result =
@@ -455,10 +546,10 @@ TEST(Optimizer, DiagnosesAWrongGradient) {
     value *= 1.1;
   }
   OptimizerOptions options;
-  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.coordinates = Coordinates::kRedundantInternal;
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
   EXPECT_EQ(result.status, Status::kSurfaceFailed);
-  EXPECT_EQ(result.reason, FailureReason::kSurfaceGradientInconsistent);
+  EXPECT_EQ(result.reason, Reason::kGradientInconsistent);
   EXPECT_FALSE(result.message.empty());
 }
 
@@ -471,7 +562,22 @@ TEST(Optimizer, AStartThatDidNotConvergeIsASurfaceFailure) {
   OptimizerOptions options;
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
   EXPECT_EQ(result.status, Status::kSurfaceFailed);
-  EXPECT_EQ(result.reason, FailureReason::kSurfaceNotConverged);
+  EXPECT_EQ(result.reason, Reason::kStartNotConverged);
+}
+
+TEST(Optimizer, RefusesInternalsOnANonInvariantSurface) {
+  // M0: the rigid-body projection is only valid on an invariant surface, and
+  // internals cannot run without it.
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter surface(morse, 9);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = morse.ReferenceGeometry();
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kRedundantInternal;
+  options.invariance = Invariance::kNone;
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  EXPECT_EQ(result.status, Status::kInvalidArgument);
+  EXPECT_EQ(result.reason, Reason::kNonInvariantInternals);
 }
 
 TEST(Optimizer, RefusesANonFiniteSurfacePoint) {
@@ -495,8 +601,9 @@ TEST(Optimizer, AnUnconvergedTrialIsRejectedAndRetried) {
   OptimizerOptions options;
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
   EXPECT_EQ(result.status, Status::kSurfaceFailed);
-  EXPECT_EQ(result.reason, FailureReason::kSurfaceNotConverged);
+  EXPECT_EQ(result.reason, Reason::kSurfaceNotConverged);
   EXPECT_GE(surface.calls, 4U);  // the start plus three retries
+  EXPECT_GE(result.notes.rejectedSteps, 3U);
 }
 
 TEST(Optimizer, RefusesTricCoordinates) {
@@ -505,7 +612,7 @@ TEST(Optimizer, RefusesTricCoordinates) {
   const std::vector<int> atomicNumbers = {8, 1, 1};
   const std::vector<double> start = morse.ReferenceGeometry();
   OptimizerOptions options;
-  options.coordinates = CoordinateSystem::kTric;
+  options.coordinates = Coordinates::kTric;
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
   EXPECT_EQ(result.status, Status::kUnsupported);
 }
@@ -516,7 +623,7 @@ TEST(Optimizer, FindsTheQuadraticSaddle) {
   const std::vector<int> atomicNumbers = {8, 1, 1};
   const std::vector<double> start = Displaced(saddle.ReferenceGeometry(), 0.03);
   OptimizerOptions options;
-  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.coordinates = Coordinates::kRedundantInternal;
   options.target = Target::kTransitionState;
   options.initialHessian = StartHessian(surface, start);
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
@@ -532,7 +639,7 @@ TEST(Optimizer, FindsTheQuadraticSaddleWithoutACallerHessian) {
   const std::vector<int> atomicNumbers = {8, 1, 1};
   const std::vector<double> start = Displaced(saddle.ReferenceGeometry(), 0.03);
   OptimizerOptions options;
-  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.coordinates = Coordinates::kRedundantInternal;
   options.target = Target::kTransitionState;
   // No initial Hessian: the search differentiates one from the gradients.
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
@@ -553,7 +660,7 @@ TEST(Optimizer, FindsTheQuadraticSaddleInCartesian) {
   const std::vector<int> atomicNumbers = {8, 1, 1};
   const std::vector<double> start = Displaced(saddle.ReferenceGeometry(), 0.03);
   OptimizerOptions options;
-  options.coordinates = CoordinateSystem::kCartesian;
+  options.coordinates = Coordinates::kCartesian;
   options.target = Target::kTransitionState;
   options.initialHessian = StartHessian(surface, start);
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
@@ -562,6 +669,23 @@ TEST(Optimizer, FindsTheQuadraticSaddleInCartesian) {
   EXPECT_EQ(result.trajectory.back().negativeEigenvalues, 1U);
   RecordProperty("quadratic_saddle_cartesian_steps",
                  std::to_string(result.trajectory.size() - 1));
+}
+
+TEST(Optimizer, ARefusedFinalHessianIsCountedAndTheRunConverges) {
+  // F5: a surface that refuses Hessians by name. The start Hessian is the
+  // caller's; the final gate's refusal is counted and the gate differentiates.
+  const testing::QuadraticSaddleSurface saddle(0.2, 0.4, 2.0);
+  ModelAdapter inner(saddle, 9);
+  HessianRefusingSurface surface(inner);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = Displaced(saddle.ReferenceGeometry(), 0.03);
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kRedundantInternal;
+  options.target = Target::kTransitionState;
+  options.initialHessian = StartHessian(inner, start);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_EQ(result.notes.hessianRefusals, 1U);
 }
 
 TEST(Optimizer, RefusesToTrustANonConvergedFinalHessian) {
@@ -573,7 +697,7 @@ TEST(Optimizer, RefusesToTrustANonConvergedFinalHessian) {
   const std::vector<int> atomicNumbers = {8, 1, 1};
   const std::vector<double> start = Displaced(saddle.ReferenceGeometry(), 0.03);
   OptimizerOptions options;
-  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.coordinates = Coordinates::kRedundantInternal;
   options.target = Target::kTransitionState;
   options.initialHessian = StartHessian(inner, start);
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
@@ -611,7 +735,7 @@ TEST(Optimizer, FindsTheTwoWellBondsSaddle) {
   const std::vector<int> atomicNumbers = {6, 6, 6};
   const std::vector<double> start = ThreeAtomGeometry(1.95, 2.05);
   OptimizerOptions options;
-  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.coordinates = Coordinates::kRedundantInternal;
   options.target = Target::kTransitionState;
   options.trustRadius = 0.2;
   options.initialHessian = StartHessian(surface, start);
@@ -631,12 +755,12 @@ TEST(Optimizer, RefusesASaddleStartWithoutNegativeCurvature) {
   const std::vector<int> atomicNumbers = {8, 1, 1};
   const std::vector<double> start = morse.ReferenceGeometry();
   OptimizerOptions options;
-  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.coordinates = Coordinates::kRedundantInternal;
   options.target = Target::kTransitionState;
   options.initialHessian = StartHessian(surface, start);
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
   EXPECT_EQ(result.status, Status::kInvalidArgument);
-  EXPECT_EQ(result.reason, FailureReason::kInvalidStart);
+  EXPECT_EQ(result.reason, Reason::kInvalidStart);
   EXPECT_FALSE(result.message.empty());
 }
 
