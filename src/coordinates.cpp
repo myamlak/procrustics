@@ -119,6 +119,240 @@ double Dihedral(const Vec3& i, const Vec3& j, const Vec3& k, const Vec3& l) {
 }
 
 /// The value of one primitive at one geometry.
+// --- Second-order dual numbers over one primitive's 12 coordinates --------
+//
+// The valence primitives' analytic second derivatives are computed by exact
+// derivative arithmetic on their value expressions, not by hand-expanded
+// formulas: a dual carries the value, the 12 first derivatives and the 12 x 12
+// second derivatives, and the arithmetic rules propagate them exactly. The K
+// term of the initial-Hessian transform is the only consumer; the cost does
+// not matter there.
+
+struct Dual2 {
+  double value = 0.0;
+  std::array<double, 12> gradient{};
+  std::array<double, 144> hessian{};
+};
+
+Dual2 Constant(double value) {
+  Dual2 out;
+  out.value = value;
+  return out;
+}
+
+Dual2 Variable(std::size_t index) {
+  Dual2 out;
+  out.gradient[index] = 1.0;
+  return out;
+}
+
+Dual2 operator+(const Dual2& left, const Dual2& right) {
+  Dual2 out;
+  out.value = left.value + right.value;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = left.gradient[i] + right.gradient[i];
+  }
+  for (std::size_t i = 0; i < 144; ++i) {
+    out.hessian[i] = left.hessian[i] + right.hessian[i];
+  }
+  return out;
+}
+
+Dual2 operator-(const Dual2& left, const Dual2& right) {
+  Dual2 out;
+  out.value = left.value - right.value;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = left.gradient[i] - right.gradient[i];
+  }
+  for (std::size_t i = 0; i < 144; ++i) {
+    out.hessian[i] = left.hessian[i] - right.hessian[i];
+  }
+  return out;
+}
+
+Dual2 operator-(const Dual2& value) {
+  Dual2 out;
+  out.value = -value.value;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = -value.gradient[i];
+  }
+  for (std::size_t i = 0; i < 144; ++i) {
+    out.hessian[i] = -value.hessian[i];
+  }
+  return out;
+}
+
+Dual2 operator*(const Dual2& left, const Dual2& right) {
+  Dual2 out;
+  out.value = left.value * right.value;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = left.gradient[i] * right.value + left.value * right.gradient[i];
+  }
+  for (std::size_t i = 0; i < 12; ++i) {
+    for (std::size_t j = 0; j < 12; ++j) {
+      out.hessian[i * 12 + j] = left.hessian[i * 12 + j] * right.value +
+                                left.gradient[i] * right.gradient[j] +
+                                left.gradient[j] * right.gradient[i] +
+                                left.value * right.hessian[i * 12 + j];
+    }
+  }
+  return out;
+}
+
+Dual2 Reciprocal(const Dual2& value) {
+  Dual2 out;
+  const double inverse = 1.0 / value.value;
+  out.value = inverse;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = -value.gradient[i] * inverse * inverse;
+  }
+  for (std::size_t i = 0; i < 12; ++i) {
+    for (std::size_t j = 0; j < 12; ++j) {
+      out.hessian[i * 12 + j] = 2.0 * value.gradient[i] * value.gradient[j] * inverse * inverse *
+                                    inverse -
+                                value.hessian[i * 12 + j] * inverse * inverse;
+    }
+  }
+  return out;
+}
+
+Dual2 operator/(const Dual2& left, const Dual2& right) { return left * Reciprocal(right); }
+
+Dual2 Sqrt(const Dual2& value) {
+  Dual2 out;
+  const double root = std::sqrt(value.value);
+  out.value = root;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = value.gradient[i] / (2.0 * root);
+  }
+  for (std::size_t i = 0; i < 12; ++i) {
+    for (std::size_t j = 0; j < 12; ++j) {
+      out.hessian[i * 12 + j] = value.hessian[i * 12 + j] / (2.0 * root) -
+                                value.gradient[i] * value.gradient[j] / (4.0 * root * root * root);
+    }
+  }
+  return out;
+}
+
+Dual2 Acos(const Dual2& value) {
+  Dual2 out;
+  const double sine = std::sqrt(1.0 - value.value * value.value);
+  out.value = std::acos(value.value);
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = -value.gradient[i] / sine;
+  }
+  for (std::size_t i = 0; i < 12; ++i) {
+    for (std::size_t j = 0; j < 12; ++j) {
+      out.hessian[i * 12 + j] = -value.hessian[i * 12 + j] / sine -
+                                value.value * value.gradient[i] * value.gradient[j] /
+                                    (sine * sine * sine);
+    }
+  }
+  return out;
+}
+
+Dual2 Atan2(const Dual2& y, const Dual2& x) {
+  Dual2 out;
+  out.value = std::atan2(y.value, x.value);
+  const double denominator = x.value * x.value + y.value * y.value;
+  const double yGradient = x.value / denominator;
+  const double xGradient = -y.value / denominator;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = yGradient * y.gradient[i] + xGradient * x.gradient[i];
+  }
+  const double yy = -2.0 * x.value * y.value / (denominator * denominator);
+  const double xx = 2.0 * x.value * y.value / (denominator * denominator);
+  const double xy = (y.value * y.value - x.value * x.value) / (denominator * denominator);
+  for (std::size_t i = 0; i < 12; ++i) {
+    for (std::size_t j = 0; j < 12; ++j) {
+      out.hessian[i * 12 + j] = yGradient * y.hessian[i * 12 + j] +
+                                xGradient * x.hessian[i * 12 + j] +
+                                yy * y.gradient[i] * y.gradient[j] +
+                                xx * x.gradient[i] * x.gradient[j] +
+                                xy * (y.gradient[i] * x.gradient[j] + x.gradient[i] * y.gradient[j]);
+    }
+  }
+  return out;
+}
+
+/// A 3-vector of duals.
+using DualVec = std::array<Dual2, 3>;
+
+DualVec Subtract(const DualVec& left, const DualVec& right) {
+  return {left[0] - right[0], left[1] - right[1], left[2] - right[2]};
+}
+
+Dual2 Dot(const DualVec& left, const DualVec& right) {
+  return left[0] * right[0] + left[1] * right[1] + left[2] * right[2];
+}
+
+DualVec Cross(const DualVec& left, const DualVec& right) {
+  return {left[1] * right[2] - left[2] * right[1], left[2] * right[0] - left[0] * right[2],
+          left[0] * right[1] - left[1] * right[0]};
+}
+
+DualVec Scale(const DualVec& vector, const Dual2& factor) {
+  return {vector[0] * factor, vector[1] * factor, vector[2] * factor};
+}
+
+Dual2 Norm(const DualVec& vector) { return Sqrt(Dot(vector, vector)); }
+
+DualVec Unit(const DualVec& vector) {
+  const Dual2 length = Norm(vector);
+  return {vector[0] / length, vector[1] / length, vector[2] / length};
+}
+
+/// The dual value of one valence primitive over its atoms' 3N coordinates; the
+/// atoms' positions in the 12-slot container are their index in primitive.atoms.
+Dual2 DualPrimitiveValue(const Primitive& primitive, std::span<const double> coordinates) {
+  // The 12 input variables: atom slot s, direction d -> index 3*s + d, with
+  // the geometry's value at the point.
+  const auto at = [&](std::size_t slot, std::size_t d) {
+    Dual2 out = Variable(3 * slot + d);
+    out.value += coordinates[3 * primitive.atoms[slot] + d];
+    return out;
+  };
+  const DualVec a{{at(0, 0), at(0, 1), at(0, 2)}};
+  switch (primitive.kind) {
+    case PrimitiveKind::kBond:
+    case PrimitiveKind::kInterFragmentBond: {
+      const DualVec b{{at(1, 0), at(1, 1), at(1, 2)}};
+      return Norm(Subtract(a, b));
+    }
+    case PrimitiveKind::kAngle: {
+      const DualVec b{{at(1, 0), at(1, 1), at(1, 2)}};
+      const DualVec c{{at(2, 0), at(2, 1), at(2, 2)}};
+      const DualVec u = Unit(Subtract(a, b));
+      const DualVec v = Unit(Subtract(c, b));
+      return Acos(Dot(u, v));
+    }
+    case PrimitiveKind::kLinearBendX:
+    case PrimitiveKind::kLinearBendY: {
+      const DualVec b{{at(1, 0), at(1, 1), at(1, 2)}};
+      const DualVec c{{at(2, 0), at(2, 1), at(2, 2)}};
+      const DualVec u = Unit(Subtract(a, b));
+      const DualVec v = Unit(Subtract(c, b));
+      const DualVec reference{Constant(primitive.reference[0]), Constant(primitive.reference[1]),
+                              Constant(primitive.reference[2])};
+      return Dot(reference, {u[0] + v[0], u[1] + v[1], u[2] + v[2]});
+    }
+    case PrimitiveKind::kDihedral: {
+      const DualVec b{{at(1, 0), at(1, 1), at(1, 2)}};
+      const DualVec c{{at(2, 0), at(2, 1), at(2, 2)}};
+      const DualVec d{{at(3, 0), at(3, 1), at(3, 2)}};
+      const DualVec b0 = Subtract(a, b);
+      const DualVec b1 = Subtract(c, b);
+      const DualVec b2 = Subtract(d, c);
+      const DualVec b1n = Unit(b1);
+      const DualVec v = Subtract(b0, Scale(b1n, Dot(b0, b1n)));
+      const DualVec w = Subtract(b2, Scale(b1n, Dot(b2, b1n)));
+      return Atan2(Dot(Cross(b1n, v), w), Dot(v, w));
+    }
+    default:
+      return Constant(0.0);
+  }
+}
+
 /// The 4x4 Coutsias matrix of a 3x3 correlation matrix R (row-major).
 std::array<double, 16> CoutsiasMatrix(const std::array<double, 9>& r) {
   const double r11 = r[0];
@@ -976,6 +1210,29 @@ std::vector<double> InternalCoordinates::SecondDerivative(std::size_t primitive,
           for (std::size_t b = 0; b < 3; ++b) {
             second[(3 * atoms[p] + a) * dimension + 3 * atoms[q] + b] =
                 local[(3 * p + a) * 3 * atoms.size() + 3 * q + b];
+          }
+        }
+      }
+    }
+    return second;
+  }
+  if (kind.kind == PrimitiveKind::kBond || kind.kind == PrimitiveKind::kInterFragmentBond ||
+      kind.kind == PrimitiveKind::kAngle || kind.kind == PrimitiveKind::kLinearBendX ||
+      kind.kind == PrimitiveKind::kLinearBendY || kind.kind == PrimitiveKind::kDihedral) {
+    const Dual2 dual = DualPrimitiveValue(kind, coordinates);
+    std::size_t used = 2;
+    if (kind.kind == PrimitiveKind::kAngle || kind.kind == PrimitiveKind::kLinearBendX ||
+        kind.kind == PrimitiveKind::kLinearBendY) {
+      used = 3;
+    } else if (kind.kind == PrimitiveKind::kDihedral) {
+      used = 4;
+    }
+    for (std::size_t p = 0; p < used; ++p) {
+      for (std::size_t a = 0; a < 3; ++a) {
+        for (std::size_t q = 0; q < used; ++q) {
+          for (std::size_t b = 0; b < 3; ++b) {
+            second[(3 * kind.atoms[p] + a) * dimension + 3 * kind.atoms[q] + b] =
+                dual.hessian[(3 * p + a) * 12 + 3 * q + b];
           }
         }
       }

@@ -388,5 +388,54 @@ TEST(TricCoordinates, TheAnalyticBMatchesTheRichardsonStencil) {
   }
 }
 
+TEST(TricCoordinates, TheSecondDerivativeMatchesTheGradientStencil) {
+  // C3: every primitive's analytic second derivative against the Richardson
+  // difference of its analytic B row, every kind, at a displaced geometry;
+  // 1e-8. The K term of the initial-Hessian transform is the consumer.
+  for (const Geometry& geometry : Geometries()) {
+    std::vector<double> displaced = geometry.coordinates;
+    for (std::size_t i = 0; i < displaced.size(); ++i) {
+      displaced[i] += 1e-3 * std::cos(static_cast<double>(i) + 2.0);
+    }
+    InternalCoordinates internals = BuildTric(geometry.atomicNumbers, displaced);
+    internals.RefreshReferences(displaced);
+    const std::size_t dimension = displaced.size();
+    const std::size_t primitives = internals.PrimitiveCount();
+    // The rotation second derivative varies enough near a small 4x4 gap that
+    // a 1e-3 stencil's truncation shows above the bar; the gate takes the
+    // finer 1e-4, still far outside roundoff (the eigen-solve's noise over
+    // 12h is ~1e-13).
+    constexpr double kH = 1e-4;
+    // The metric at the two Richardson offsets, per coordinate.
+    for (std::size_t k = 0; k < dimension; ++k) {
+      std::array<InternalMetric, 4> metrics;
+      bool ok = true;
+      const std::array<double, 4> offsets = {-2.0 * kH, -kH, kH, 2.0 * kH};
+      for (std::size_t s = 0; s < 4 && ok; ++s) {
+        std::vector<double> shifted = displaced;
+        shifted[k] += offsets[s];
+        std::string message;
+        ok = internals.Metric(shifted, metrics[s], message) == Status::kOk;
+      }
+      ASSERT_TRUE(ok) << geometry.name;
+      double worst = 0.0;
+      for (std::size_t r = 0; r < primitives; ++r) {
+        const std::vector<double> second = internals.SecondDerivative(r, displaced);
+        for (std::size_t l = 0; l < dimension; ++l) {
+          const double near = metrics[2].wilsonB[r * dimension + l] -
+                              metrics[1].wilsonB[r * dimension + l];
+          const double far = metrics[3].wilsonB[r * dimension + l] -
+                             metrics[0].wilsonB[r * dimension + l];
+          const double fd = (8.0 * near - far) / (12.0 * kH);
+          if (std::abs(second[k * dimension + l] - fd) > worst) {
+            worst = std::abs(second[k * dimension + l] - fd);
+          }
+        }
+      }
+      EXPECT_LE(worst, 1e-8) << geometry.name << " coordinate " << k << " worst " << worst;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace procrustics
