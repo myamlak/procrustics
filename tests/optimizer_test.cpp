@@ -423,9 +423,21 @@ TEST(Optimizer, TheReasonTableIsPinned) {
   EXPECT_STREQ(ReasonId(Reason::kEigenFailure), "procrustics.v1.minimize.eigen-failure");
   EXPECT_EQ(StatusOf(Reason::kNone), Status::kOk);
   EXPECT_EQ(StatusOf(Reason::kStepLimit), Status::kNotConverged);
+  EXPECT_EQ(StatusOf(Reason::kTrustCollapse), Status::kNotConverged);
+  EXPECT_EQ(StatusOf(Reason::kEigenFailure), Status::kNotConverged);
   EXPECT_EQ(StatusOf(Reason::kGradientInconsistent), Status::kSurfaceFailed);
+  EXPECT_EQ(StatusOf(Reason::kSurfaceNotConverged), Status::kSurfaceFailed);
+  EXPECT_EQ(StatusOf(Reason::kSurfaceError), Status::kSurfaceFailed);
+  EXPECT_EQ(StatusOf(Reason::kStartNotConverged), Status::kSurfaceFailed);
   EXPECT_EQ(StatusOf(Reason::kConstraintDependent), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kConstraintInfeasible), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kConstraintDegenerate), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kSymmetryInconsistent), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kNonInvariantInternals), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kInvalidInput), Status::kInvalidArgument);
+  EXPECT_EQ(StatusOf(Reason::kInvalidStart), Status::kInvalidArgument);
   EXPECT_EQ(StatusOf(Reason::kTransitionStateUnsupported), Status::kUnsupported);
+  EXPECT_EQ(StatusOf(Reason::kConstraintsUnsupported), Status::kUnsupported);
 }
 
 TEST(Optimizer, MinimisesTheRosenbrockBonds) {
