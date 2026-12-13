@@ -210,8 +210,8 @@ void AddPrimitiveDerivative(const Primitive& primitive, std::span<const double> 
       const double hg = Dot(h, g);
       const Vec3 d2 = Add(Scale(av, gn / a2 + fg / (a2 * gn)),
                           Scale(bv, -hg / (b2 * gn)));
-      const Vec3 d3 = Add(Scale(bv, -gn / b2 - hg / (b2 * gn)),
-                          Scale(av, fg / (a2 * gn)));
+      const Vec3 d3 = Add(Scale(bv, -gn / b2 + hg / (b2 * gn)),
+                          Scale(av, -fg / (a2 * gn)));
       add(atoms[0], d1);
       add(atoms[1], d2);
       add(atoms[2], d3);

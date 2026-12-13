@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <numbers>
 #include <random>
+#include <sstream>
+#include <iomanip>
 #include <span>
 #include <string>
 #include <vector>
@@ -93,6 +95,13 @@ InternalCoordinates Build(const Fixture& fixture) {
   return coordinates;
 }
 
+/// Scientific notation with enough digits for a recorded residual.
+std::string Scientific(double value) {
+  std::ostringstream stream;
+  stream << std::scientific << std::setprecision(3) << value;
+  return stream.str();
+}
+
 double LargestMagnitude(std::span<const double> values) {
   double largest = 0.0;
   for (double value : values) {
@@ -131,6 +140,8 @@ TEST(Coordinates, WilsonBMatchesFiniteDifferences) {
     std::vector<double> forward(fixture.coordinates.begin(), fixture.coordinates.end());
     std::vector<double> backward(fixture.coordinates.begin(), fixture.coordinates.end());
     double worst = 0.0;
+    std::size_t worstRow = 0;
+    std::size_t worstCoordinate = 0;
     for (std::size_t d = 0; d < dimension; ++d) {
       forward[d] += kStep;
       backward[d] -= kStep;
@@ -139,13 +150,27 @@ TEST(Coordinates, WilsonBMatchesFiniteDifferences) {
       forward[d] -= kStep;
       backward[d] += kStep;
       for (std::size_t r = 0; r < primitiveCount; ++r) {
-        const double finiteDifference = (plus[r] - minus[r]) / (2.0 * kStep);
+        double difference = plus[r] - minus[r];
+        // A dihedral that crosses the (-pi, pi] cut between the two probes
+        // shows a 2 pi difference that is not a derivative error; wrap it.
+        if (coordinates.Primitives()[r].kind == PrimitiveKind::kDihedral) {
+          difference = std::remainder(difference, 2.0 * std::numbers::pi);
+        }
+        const double finiteDifference = difference / (2.0 * kStep);
         const double analytic = metric.wilsonB[r * dimension + d];
-        worst = std::max(worst, std::abs(finiteDifference - analytic));
+        if (std::abs(finiteDifference - analytic) > worst) {
+          worst = std::abs(finiteDifference - analytic);
+          worstRow = r;
+          worstCoordinate = d;
+        }
       }
     }
     const double scale = std::max(LargestMagnitude(metric.wilsonB), 1.0);
-    EXPECT_LT(worst / scale, 1e-8) << fixture.name << ": max |B - B_FD| = " << worst;
+    RecordProperty("b_worst_" + fixture.name, Scientific(worst / scale));
+    EXPECT_LT(worst / scale, 1e-8)
+        << fixture.name << ": max |B - B_FD| = " << worst << " at row " << worstRow << " (kind "
+        << static_cast<int>(coordinates.Primitives()[worstRow].kind) << ") coordinate "
+        << worstCoordinate;
   }
 }
 
@@ -155,6 +180,7 @@ TEST(Coordinates, BackTransformationReachesTheTarget) {
   for (const Fixture& fixture : Fixtures()) {
     const InternalCoordinates coordinates = Build(fixture);
     const std::size_t primitiveCount = coordinates.PrimitiveCount();
+    double worstResidual = 0.0;
     for (int trial = 0; trial < 20; ++trial) {
       std::vector<double> step(primitiveCount, 0.0);
       double norm = 0.0;
@@ -168,6 +194,7 @@ TEST(Coordinates, BackTransformationReachesTheTarget) {
       }
       BackTransformReport report;
       const std::vector<double> end = coordinates.BackTransform(fixture.coordinates, step, report);
+      worstResidual = std::max(worstResidual, report.projectedResidual);
       EXPECT_FALSE(report.fellBackToFirstOrder) << fixture.name << " trial " << trial;
       EXPECT_LE(report.projectedResidual, 1e-10)
           << fixture.name << " trial " << trial << " residual " << report.projectedResidual;
@@ -179,6 +206,7 @@ TEST(Coordinates, BackTransformationReachesTheTarget) {
       EXPECT_EQ(end.size(), fixture.coordinates.size());
       (void)achieved;
     }
+    RecordProperty("backtransform_worst_" + fixture.name, Scientific(worstResidual));
   }
 }
 
