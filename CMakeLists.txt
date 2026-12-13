@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 # Standalone boundary: no dependencies beyond the standard library, no PCH,
 # no foreign targets, paths or types.
-project(procrustics VERSION 0.1.0 LANGUAGES CXX)
+project(procrustics VERSION 0.2.0 LANGUAGES CXX)
 
 if (CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(PROCRUSTICS_TOP_LEVEL ON)
@@ -17,7 +17,9 @@ option(PROCRUSTICS_BUILD_TESTS "Build the procrustics test suite (gtest, FetchCo
 option(PROCRUSTICS_WERROR "Treat warnings in procrustics's own code as errors" ON)
 
 add_library(procrustics
+    src/coordinates.cpp
     src/status.cpp
+    src/symmetric_eigen.cpp
 )
 add_library(procrustics::procrustics ALIAS procrustics)
 
@@ -101,6 +103,7 @@ if (PROCRUSTICS_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
 
     add_executable(procrustics-tests
+        tests/coordinates_test.cpp
         tests/model_surfaces.cpp
         tests/model_surfaces_test.cpp
         tests/surface_test.cpp)

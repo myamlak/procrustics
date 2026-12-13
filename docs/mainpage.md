@@ -21,6 +21,10 @@ of atom i), and the caller's atom order is never permuted.
 @defgroup procrustics-core Core interface
 @brief Error-as-value status, request masks and the surface seam.
 
+@defgroup procrustics-coordinates Internal coordinates
+@brief Redundant primitive internal coordinates, the B matrix, the metric and
+the back-transformation.
+
 ## Versioning
 
 Semantic Versioning, with the version identifier in `CMakeLists.txt` and the
