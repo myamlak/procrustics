@@ -336,6 +336,31 @@ TEST(SymmetricEigenTest, RankDeficientMetricsKeepTheirSpectrum) {
   EXPECT_LE(std::abs(values.front()), 1e-8 * largest);
 }
 
+TEST(SymmetricEigenTest, AZeroDiagonalMatrixStillDeflates) {
+  // A path adjacency (P6: zeros on the diagonal, ones off it). Its matrix
+  // scale is zero, so a deflation test that relied on that scale alone would
+  // never fire; the per-pair leg deflates once the rotations put mass on the
+  // diagonal. Spectrum: 2 cos(k pi / 7), k = 1..6.
+  constexpr std::size_t kOrder = 6;
+  std::vector<double> a(kOrder * kOrder, 0.0);
+  for (std::size_t i = 0; i + 1 < kOrder; ++i) {
+    a[i * kOrder + i + 1] = 1.0;
+    a[(i + 1) * kOrder + i] = 1.0;
+  }
+  std::vector<double> work = a;
+  std::vector<double> values;
+  std::vector<double> vectors;
+  ASSERT_TRUE(SymmetricEigen(work, kOrder, values, vectors));
+  const double pi = std::acos(-1.0);
+  for (std::size_t k = 0; k < kOrder; ++k) {
+    const double expected = 2.0 * std::cos(static_cast<double>(kOrder - k) * pi /
+                                           static_cast<double>(kOrder + 1));
+    EXPECT_NEAR(values[k], expected, 1e-13) << "eigenvalue " << k;
+  }
+  EXPECT_LE(Residual(a, values, vectors, kOrder), 1e-12 * MaxAbs(a));
+  EXPECT_LE(OrthogonalityDefect(vectors, kOrder), 1e-13);
+}
+
 TEST(SymmetricEigenTest, CrossChecksWithinAnIndependentAlgorithm) {
   for (std::size_t n : {3U, 7U, 12U, 25U}) {
     const std::vector<double> a = RandomSymmetric(n, 100 + n);
