@@ -34,7 +34,10 @@ enum class CoordinateSystem : std::uint8_t {
 enum class Target : std::uint8_t {
   /// A minimum: every curvature positive.
   kMinimum = 0,
-  /// A first-order saddle; not served yet.
+  /// A first-order saddle: one curvature negative, the rest positive. The
+  /// search needs a start Hessian with a negative eigenvalue to follow; when
+  /// the caller supplies none, a finite-difference Hessian is built from the
+  /// surface's gradients.
   kTransitionState = 1,
 };
 
@@ -144,6 +147,9 @@ struct OptimizationStep {
   HessianSource hessianSource = HessianSource::kModel;
   /// Negative eigenvalues of the model Hessian in the step basis.
   std::size_t negativeEigenvalues = 0;
+  /// Transition-state searches: the ascending-eigenvalue index of the mode
+  /// the step climbed; unused for minimisation.
+  std::size_t followedMode = 0;
 };
 
 /// The outcome of one optimisation. A failure is a value with a reason and a

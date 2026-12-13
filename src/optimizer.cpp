@@ -5,12 +5,14 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "procrustics/coordinates.hpp"
+#include "procrustics/finite_difference.hpp"
 #include "symmetric_eigen.hpp"
 
 namespace procrustics {
@@ -326,6 +328,141 @@ bool BfgsUpdate(std::vector<double>& hessian, const std::vector<double>& s,
   return true;
 }
 
+struct HessianEigen {
+  std::vector<double> values;
+  std::vector<double> vectors;  // columns
+  std::size_t negative = 0;
+};
+
+/// Eigen-decomposition of a step-basis Hessian, with its negative count.
+HessianEigen Decompose(const std::vector<double>& hessian, std::size_t n) {
+  HessianEigen out;
+  std::vector<double> matrix = hessian;
+  internal::SymmetricEigen(matrix, n, out.values, out.vectors);
+  for (double value : out.values) {
+    if (value < 0.0) {
+      ++out.negative;
+    }
+  }
+  return out;
+}
+
+/// The partitioned RFO step for a first-order saddle (Baker 1986): the
+/// followed mode is maximised with lambda_p = (b + sqrt(b^2 + 4 F^2)) / 2,
+/// the remaining block is minimised with its own RFO shift, and the step is
+/// scaled to the trust radius when it exceeds it.
+RfoStep SaddleStep(const HessianEigen& eigen, const std::vector<double>& gradient,
+                   std::size_t n, double radius, std::size_t followed) {
+  RfoStep out;
+  out.step.assign(n, 0.0);
+  out.negative = eigen.negative;
+  if (n == 0) {
+    return out;
+  }
+  const auto& w = eigen.values;
+  const auto& v = eigen.vectors;
+  std::vector<double> f(n, 0.0);
+  for (std::size_t k = 0; k < n; ++k) {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      sum += v[i * n + k] * gradient[i];
+    }
+    f[k] = sum;
+  }
+  // The remaining block's RFO shift: the lowest eigenvalue of the augmented
+  // Hessian of the others (diagonal in this basis).
+  const std::size_t m = n - 1;
+  std::vector<double> augmented((m + 1) * (m + 1), 0.0);
+  std::vector<std::size_t> others;
+  others.reserve(m);
+  for (std::size_t k = 0; k < n; ++k) {
+    if (k != followed) {
+      others.push_back(k);
+    }
+  }
+  for (std::size_t a = 0; a < m; ++a) {
+    augmented[a * (m + 1) + a] = w[others[a]];
+    augmented[a * (m + 1) + m] = f[others[a]];
+    augmented[m * (m + 1) + a] = f[others[a]];
+  }
+  std::vector<double> augmentedValues;
+  std::vector<double> augmentedVectors;
+  internal::SymmetricEigen(augmented, m + 1, augmentedValues, augmentedVectors);
+  const double shiftMin = augmentedValues[0];
+  const double shiftMax = 0.5 * w[followed] +
+                          0.5 * std::sqrt(w[followed] * w[followed] +
+                                          4.0 * f[followed] * f[followed]);
+  std::vector<double> coefficients(n, 0.0);
+  const double denominator = w[followed] - shiftMax;
+  coefficients[followed] = std::abs(denominator) > 1e-14 ? -f[followed] / denominator : 0.0;
+  for (std::size_t k = 0; k < n; ++k) {
+    if (k == followed) {
+      continue;
+    }
+    const double difference = w[k] - shiftMin;
+    coefficients[k] = std::abs(difference) > 1e-14 ? -f[k] / difference : 0.0;
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    double sum = 0.0;
+    for (std::size_t k = 0; k < n; ++k) {
+      sum += v[i * n + k] * coefficients[k];
+    }
+    out.step[i] = sum;
+  }
+  const double norm = NormOf(out.step);
+  if (norm > radius && norm > 0.0) {
+    for (double& value : out.step) {
+      value *= radius / norm;
+    }
+  }
+  out.predicted = Dot(gradient, out.step);
+  for (std::size_t i = 0; i < n; ++i) {
+    double sum = 0.0;
+    for (std::size_t k = 0; k < n; ++k) {
+      sum += w[k] * v[i * n + k] * coefficients[k];
+    }
+    out.predicted += 0.5 * out.step[i] * sum;
+  }
+  return out;
+}
+
+/// The Bofill update (Bofill 1994): a convex blend of the MS and PSB updates
+/// that keeps a negative eigenvalue alive.
+bool BofillUpdate(std::vector<double>& hessian, const std::vector<double>& s,
+                  const std::vector<double>& y, std::size_t n) {
+  const double ss = Dot(s, s);
+  if (ss < 1e-20) {
+    return false;
+  }
+  std::vector<double> hs(n, 0.0);
+  for (std::size_t i = 0; i < n; ++i) {
+    double sum = 0.0;
+    for (std::size_t j = 0; j < n; ++j) {
+      sum += hessian[i * n + j] * s[j];
+    }
+    hs[i] = sum;
+  }
+  std::vector<double> xi(n, 0.0);
+  for (std::size_t i = 0; i < n; ++i) {
+    xi[i] = y[i] - hs[i];
+  }
+  const double sxi = Dot(s, xi);
+  const double xixi = Dot(xi, xi);
+  if (xixi < 1e-30) {
+    return false;
+  }
+  const double phi = (sxi * sxi) / (ss * xixi);
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = 0; j < n; ++j) {
+      const double ms = std::abs(sxi) > 1e-14 ? xi[i] * xi[j] / sxi : 0.0;
+      const double psb = (xi[i] * s[j] + s[i] * xi[j]) / ss -
+                         sxi * s[i] * s[j] / (ss * ss);
+      hessian[i * n + j] += phi * ms + (1.0 - phi) * psb;
+    }
+  }
+  return true;
+}
+
 struct Measurements {
   double maxForce = 0.0;
   double rmsForce = 0.0;
@@ -417,6 +554,92 @@ bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
 
 }  // namespace
 
+namespace {
+
+/// The exact internal Hessian of a caller-supplied Cartesian Hessian at a
+/// generally non-stationary geometry.
+///
+/// Each delocalised direction is displaced by the minimum-norm Cartesian step
+/// B^T G^- U[:, k] h; the internal gradient at the displaced points follows
+/// from the caller's Hessian (g_x +- H dx), and central differences of it,
+/// projected back on U, give the internal Hessian. Paid once per call: two
+/// metric evaluations per active direction.
+std::vector<double> InternalHessianFromCartesian(const InternalCoordinates& internals,
+                                                 std::span<const double> coordinates,
+                                                 std::span<const double> cartesianGradient,
+                                                 std::span<const double> cartesianHessian) {
+  const InternalMetric metric = internals.Metric(coordinates);
+  const std::size_t n = internals.PrimitiveCount();
+  const std::size_t dimension = coordinates.size();
+  const std::size_t active = metric.activeCount;
+  constexpr double kStep = 1e-5;
+  std::vector<double> delocalisedHessian(active * active, 0.0);
+  const auto internalGradientAt = [&](std::span<const double> at) {
+    std::vector<double> shifted(dimension, 0.0);
+    for (std::size_t i = 0; i < dimension; ++i) {
+      double sum = cartesianGradient[i];
+      for (std::size_t j = 0; j < dimension; ++j) {
+        sum += cartesianHessian[i * dimension + j] * (at[j] - coordinates[j]);
+      }
+      shifted[i] = sum;
+    }
+    return internals.ToInternalGradient(internals.Metric(at), shifted);
+  };
+  std::vector<double> forward(coordinates.begin(), coordinates.end());
+  std::vector<double> backward(coordinates.begin(), coordinates.end());
+  for (std::size_t k = 0; k < active; ++k) {
+    std::vector<double> weights(n, 0.0);
+    for (std::size_t r = 0; r < n; ++r) {
+      double sum = 0.0;
+      for (std::size_t s = 0; s < n; ++s) {
+        sum += metric.generalisedInverse[r * n + s] * metric.delocalised[s * active + k];
+      }
+      weights[r] = sum;
+    }
+    for (std::size_t i = 0; i < dimension; ++i) {
+      double displacement = 0.0;
+      for (std::size_t r = 0; r < n; ++r) {
+        displacement += metric.wilsonB[r * dimension + i] * weights[r] * kStep;
+      }
+      forward[i] = coordinates[i] + displacement;
+      backward[i] = coordinates[i] - displacement;
+    }
+    const std::vector<double> plus = internalGradientAt(forward);
+    const std::vector<double> minus = internalGradientAt(backward);
+    for (std::size_t l = 0; l < active; ++l) {
+      double sum = 0.0;
+      for (std::size_t r = 0; r < n; ++r) {
+        sum += metric.delocalised[r * active + l] * (plus[r] - minus[r]) / (2.0 * kStep);
+      }
+      delocalisedHessian[l * active + k] = sum;
+    }
+  }
+  for (std::size_t a = 0; a < active; ++a) {
+    for (std::size_t b = a + 1; b < active; ++b) {
+      const double average =
+          0.5 * (delocalisedHessian[a * active + b] + delocalisedHessian[b * active + a]);
+      delocalisedHessian[a * active + b] = average;
+      delocalisedHessian[b * active + a] = average;
+    }
+  }
+  std::vector<double> transformed(n * n, 0.0);
+  for (std::size_t a = 0; a < n; ++a) {
+    for (std::size_t b = 0; b < n; ++b) {
+      double sum = 0.0;
+      for (std::size_t p = 0; p < active; ++p) {
+        for (std::size_t q = 0; q < active; ++q) {
+          sum += metric.delocalised[a * active + p] * delocalisedHessian[p * active + q] *
+                 metric.delocalised[b * active + q];
+        }
+      }
+      transformed[a * n + b] = sum;
+    }
+  }
+  return transformed;
+}
+
+}  // namespace
+
 OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                             std::span<const int> atomicNumbers, const OptimizerOptions& options) {
   OptimizationResult result;
@@ -426,11 +649,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     result.message = "the start geometry does not match the atom count";
     return result;
   }
-  if (options.target == Target::kTransitionState) {
-    result.status = Status::kUnsupported;
-    result.message = "transition-state searches are not served yet";
-    return result;
-  }
+  const bool saddle = options.target == Target::kTransitionState;
   if (options.coordinates == CoordinateSystem::kTric) {
     result.status = Status::kUnsupported;
     result.message = "translation-rotation internal coordinates are not served yet";
@@ -441,11 +660,19 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   std::vector<double> coordinates(start.begin(), start.end());
   std::string text;
 
+  // A transition-state search needs a start Hessian; when the caller supplies
+  // none, the surface is wrapped and its gradients differentiate one.
+  std::unique_ptr<FiniteDifferenceSurface> finiteDifference;
+  if (saddle && options.initialHessian.empty()) {
+    finiteDifference = std::make_unique<FiniteDifferenceSurface>(surface);
+  }
+  Surface& effective = finiteDifference ? static_cast<Surface&>(*finiteDifference) : surface;
+
   auto evaluate = [&](std::span<const double> at, SurfacePoint& into) {
     into = SurfacePoint{};
     text.clear();
     ++result.surfaceCalls;
-    return surface.Evaluate(at, Request::kEnergy | Request::kGradient, into, text);
+    return effective.Evaluate(at, Request::kEnergy | Request::kGradient, into, text);
   };
 
   SurfacePoint point;
@@ -494,95 +721,45 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     result.coordinates = coordinates;
     return result;
   }
+  std::vector<double> finiteDifferenceStartHessian;
+  if (saddle && options.initialHessian.empty()) {
+    SurfacePoint hessianPoint;
+    std::string hessianMessage;
+    ++result.surfaceCalls;
+    const Status hessianStatus = effective.Evaluate(
+        coordinates, Request::kEnergy | Request::kHessian, hessianPoint, hessianMessage);
+    if (hessianStatus != Status::kOk || !HasRequest(hessianPoint.fulfilled, Request::kHessian) ||
+        hessianPoint.hessian.size() != dimension * dimension) {
+      result.status = Status::kUnsupported;
+      result.reason = FailureReason::kUnsupportedRequest;
+      result.message =
+          "a transition-state search needs a start Hessian and the surface serves none";
+      result.coordinates = coordinates;
+      return result;
+    }
+    finiteDifferenceStartHessian = std::move(hessianPoint.hessian);
+  }
+  const std::vector<double>& startHessian =
+      options.initialHessian.empty() ? finiteDifferenceStartHessian : options.initialHessian;
 
   std::vector<double> hessian;  // in the primitive (internal) or Cartesian basis
-  HessianSource source =
-      options.initialHessian.empty() ? HessianSource::kModel : HessianSource::kAnalytic;
+  HessianSource source = !options.initialHessian.empty()
+                             ? HessianSource::kAnalytic
+                             : (finiteDifference ? HessianSource::kFiniteDifference
+                                                 : HessianSource::kModel);
   if (internal) {
-    hessian = ModelHessian(internals, atomicNumbers, coordinates);
-    if (!options.initialHessian.empty()) {
-      const InternalMetric metric = internals.Metric(coordinates);
-      const std::size_t n = internals.PrimitiveCount();
-      // The exact internal Hessian at this (generally non-stationary) point:
-      // differentiate the internal gradient along each delocalised direction,
-      // with the caller's Cartesian Hessian giving the gradient's linear
-      // response. Two metric evaluations per active direction; paid once.
-      const std::size_t active = metric.activeCount;
-      constexpr double kStep = 1e-5;
-      std::vector<double> delocalisedHessian(active * active, 0.0);
-      const auto internalGradientAt = [&](std::span<const double> at) {
-        std::vector<double> shifted(dimension, 0.0);
-        for (std::size_t i = 0; i < dimension; ++i) {
-          double sum = point.gradient[i];
-          for (std::size_t j = 0; j < dimension; ++j) {
-            sum += options.initialHessian[i * dimension + j] * (at[j] - coordinates[j]);
-          }
-          shifted[i] = sum;
-        }
-        return internals.ToInternalGradient(internals.Metric(at), shifted);
-      };
-      std::vector<double> forward(coordinates.begin(), coordinates.end());
-      std::vector<double> backward(coordinates.begin(), coordinates.end());
-      for (std::size_t k = 0; k < active; ++k) {
-        // The minimum-norm Cartesian displacement for a unit delocalised
-        // step is B^T G^- U[:, k] h.
-        std::vector<double> weights(n, 0.0);
-        for (std::size_t r = 0; r < n; ++r) {
-          double sum = 0.0;
-          for (std::size_t s = 0; s < n; ++s) {
-            sum += metric.generalisedInverse[r * n + s] * metric.delocalised[s * active + k];
-          }
-          weights[r] = sum;
-        }
-        for (std::size_t i = 0; i < dimension; ++i) {
-          double displacement = 0.0;
-          for (std::size_t r = 0; r < n; ++r) {
-            displacement += metric.wilsonB[r * dimension + i] * weights[r] * kStep;
-          }
-          forward[i] = coordinates[i] + displacement;
-          backward[i] = coordinates[i] - displacement;
-        }
-        const std::vector<double> plus = internalGradientAt(forward);
-        const std::vector<double> minus = internalGradientAt(backward);
-        for (std::size_t l = 0; l < active; ++l) {
-          double sum = 0.0;
-          for (std::size_t r = 0; r < n; ++r) {
-            sum += metric.delocalised[r * active + l] * (plus[r] - minus[r]) / (2.0 * kStep);
-          }
-          delocalisedHessian[l * active + k] = sum;
-        }
-      }
-      for (std::size_t a = 0; a < active; ++a) {
-        for (std::size_t b = a + 1; b < active; ++b) {
-          const double average =
-              0.5 * (delocalisedHessian[a * active + b] + delocalisedHessian[b * active + a]);
-          delocalisedHessian[a * active + b] = average;
-          delocalisedHessian[b * active + a] = average;
-        }
-      }
-      std::vector<double> transformed(n * n, 0.0);
-      for (std::size_t a = 0; a < n; ++a) {
-        for (std::size_t b = 0; b < n; ++b) {
-          double sum = 0.0;
-          for (std::size_t p = 0; p < active; ++p) {
-            for (std::size_t q = 0; q < active; ++q) {
-              sum += metric.delocalised[a * active + p] *
-                     delocalisedHessian[p * active + q] * metric.delocalised[b * active + q];
-            }
-          }
-          transformed[a * n + b] = sum;
-        }
-      }
-      hessian = std::move(transformed);
-
+    if (startHessian.empty()) {
+      hessian = ModelHessian(internals, atomicNumbers, coordinates);
+    } else {
+      hessian = InternalHessianFromCartesian(internals, coordinates, point.gradient, startHessian);
     }
-  } else if (options.initialHessian.empty()) {
+  } else if (startHessian.empty()) {
     hessian.assign(dimension * dimension, 0.0);
     for (std::size_t i = 0; i < dimension; ++i) {
       hessian[i * dimension + i] = 0.5;
     }
   } else {
-    hessian = options.initialHessian;
+    hessian = startHessian;
   }
 
   double energy = point.energy;
