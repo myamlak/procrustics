@@ -7,7 +7,11 @@ cmake_minimum_required(VERSION 3.25)
 # paths.
 project(procrustics-consumer LANGUAGES CXX)
 
-find_package(procrustics 0.1 REQUIRED)
+# No version request: this probe exists to prove that whatever the tree
+# installs can be found, linked and run, and the package's SameMinorVersion
+# policy deliberately refuses a consumer that asks for an older minor (a 0.x
+# minor is where incompatible changes land).
+find_package(procrustics REQUIRED)
 
 add_executable(procrustics-consumer main.cpp)
 target_link_libraries(procrustics-consumer PRIVATE procrustics::procrustics)
