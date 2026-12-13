@@ -1,0 +1,462 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <functional>
+#include <numbers>
+#include <span>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "model_surfaces.hpp"
+#include "procrustics/optimizer.hpp"
+
+namespace procrustics {
+namespace {
+
+constexpr double kAngstromToBohr = 1.8897261246257702;
+
+/// A model surface of dimension D, exposed as a Surface over a 3N-atom
+/// geometry: the first D coordinates are the model's, the rest are padded
+/// with zero gradient and curvature.
+class ModelAdapter final : public Surface {
+ public:
+  ModelAdapter(const testing::ModelSurface& model, std::size_t dimension)
+      : model_(model), dimension_(dimension) {
+    EXPECT_GE(dimension, model.Dimension());
+  }
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    ++calls;
+    point = SurfacePoint{};
+    message.clear();
+    if (coordinates.size() != dimension_) {
+      message = "the coordinate count does not match the atom count";
+      return Status::kInvalidArgument;
+    }
+    if (request == Request::kNone) {
+      message = "the empty request asks for nothing";
+      return Status::kInvalidArgument;
+    }
+    const std::vector<double> reduced(coordinates.begin(),
+                                      coordinates.begin() +
+                                          static_cast<std::ptrdiff_t>(model_.Dimension()));
+    const testing::OraclePoint evaluated = model_.Evaluate(reduced);
+    point.energy = evaluated.energy;
+    point.converged = true;
+    point.fulfilled = request & Request::kEnergy;
+    if (HasRequest(request, Request::kGradient)) {
+      point.gradient.assign(dimension_, 0.0);
+      for (std::size_t i = 0; i < model_.Dimension(); ++i) {
+        point.gradient[i] = evaluated.gradient[i];
+      }
+      point.fulfilled = point.fulfilled | Request::kGradient;
+    }
+    if (HasRequest(request, Request::kHessian)) {
+      point.hessian.assign(dimension_ * dimension_, 0.0);
+      for (std::size_t i = 0; i < model_.Dimension(); ++i) {
+        for (std::size_t j = 0; j < model_.Dimension(); ++j) {
+          point.hessian[i * dimension_ + j] =
+              evaluated.hessian[i * model_.Dimension() + j];
+        }
+      }
+      point.fulfilled = point.fulfilled | Request::kHessian;
+      point.hessianSource = HessianSource::kAnalytic;
+    }
+    return Status::kOk;
+  }
+
+  std::size_t calls = 0;
+
+ private:
+  const testing::ModelSurface& model_;
+  std::size_t dimension_;
+};
+
+/// A Surface whose gradient is a fixed surface's negated: the wrong-sign
+/// control.
+class SignFlippedSurface final : public Surface {
+ public:
+  explicit SignFlippedSurface(Surface& inner) : inner_(inner) {}
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    const Status status = inner_.Evaluate(coordinates, request, point, message);
+    if (status != Status::kOk) {
+      return status;
+    }
+    for (double& value : point.gradient) {
+      value = -value;
+    }
+    return Status::kOk;
+  }
+
+ private:
+  Surface& inner_;
+};
+
+/// A Surface that reports its evaluations as not converged.
+class NeverConvergedSurface final : public Surface {
+ public:
+  NeverConvergedSurface(Surface& inner, bool onlyTrials) : inner_(inner), onlyTrials_(onlyTrials) {}
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    ++calls;
+    const Status status = inner_.Evaluate(coordinates, request, point, message);
+    if (status == Status::kOk && (!onlyTrials_ || calls > 1)) {
+      point.converged = false;
+    }
+    return status;
+  }
+
+  std::size_t calls = 0;
+
+ private:
+  Surface& inner_;
+  bool onlyTrials_;
+};
+
+/// A rotation-invariant surface that is a two-dimensional function of the
+/// two leading bond lengths: E = f(r01, r12). Used to embed the algebraic
+/// oracles in a genuine molecular geometry.
+class BondFunctionSurface final : public Surface {
+ public:
+  using Function = std::function<double(double, double)>;
+  /// The 2x2 Hessian of the bond function, row-major.
+  using HessianFunction = std::function<std::array<double, 4>(double, double)>;
+
+  explicit BondFunctionSurface(Function function, HessianFunction hessian = {})
+      : function_(std::move(function)), hessian_(std::move(hessian)) {}
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    ++calls;
+    point = SurfacePoint{};
+    message.clear();
+    if (coordinates.size() != 9) {
+      message = "the bond-function surface holds three atoms";
+      return Status::kInvalidArgument;
+    }
+    if (request == Request::kNone) {
+      message = "the empty request asks for nothing";
+      return Status::kInvalidArgument;
+    }
+    const std::array<double, 2> q = {Distance(coordinates, 0, 1), Distance(coordinates, 1, 2)};
+    point.energy = function_(q[0], q[1]);
+    point.converged = true;
+    point.fulfilled = request & Request::kEnergy;
+    if (HasRequest(request, Request::kGradient)) {
+      const std::array<double, 2> dq = Derivative(q[0], q[1]);
+      point.gradient.assign(9, 0.0);
+      for (std::size_t k = 0; k < 2; ++k) {
+        const std::size_t i = k;
+        const std::size_t j = k + 1;
+        for (std::size_t d = 0; d < 3; ++d) {
+          const double unit = (coordinates[3 * i + d] - coordinates[3 * j + d]) / q[k];
+          point.gradient[3 * i + d] += dq[k] * unit;
+          point.gradient[3 * j + d] -= dq[k] * unit;
+        }
+      }
+      point.fulfilled = point.fulfilled | Request::kGradient;
+    }
+    if (HasRequest(request, Request::kHessian) && hessian_) {
+      const std::array<double, 4> hq = hessian_(q[0], q[1]);
+      const std::array<double, 2> dq = Derivative(q[0], q[1]);
+      point.hessian.assign(81, 0.0);
+      // grad vectors of the two bonds.
+      std::array<std::array<double, 9>, 2> gradients{};
+      for (std::size_t k = 0; k < 2; ++k) {
+        for (std::size_t d = 0; d < 3; ++d) {
+          const double unit = (coordinates[3 * k + d] - coordinates[3 * (k + 1) + d]) / q[k];
+          gradients[k][3 * k + d] = unit;
+          gradients[k][3 * (k + 1) + d] = -unit;
+        }
+      }
+      for (std::size_t a = 0; a < 2; ++a) {
+        for (std::size_t b = 0; b < 2; ++b) {
+          for (std::size_t i = 0; i < 9; ++i) {
+            for (std::size_t j = 0; j < 9; ++j) {
+              point.hessian[i * 9 + j] += hq[a * 2 + b] * gradients[a][i] * gradients[b][j];
+            }
+          }
+        }
+      }
+      // The bond lengths' own second derivatives.
+      for (std::size_t a = 0; a < 2; ++a) {
+        const std::size_t first = a;
+        const std::size_t second = a + 1;
+        std::array<double, 3> unit{};
+        for (std::size_t d = 0; d < 3; ++d) {
+          unit[d] = (coordinates[3 * first + d] - coordinates[3 * second + d]) / q[a];
+        }
+        const std::array<std::size_t, 2> atoms = {first, second};
+        for (std::size_t p = 0; p < 2; ++p) {
+          for (std::size_t r = 0; r < 2; ++r) {
+            const double sign = p == r ? 1.0 : -1.0;
+            for (std::size_t d = 0; d < 3; ++d) {
+              for (std::size_t e = 0; e < 3; ++e) {
+                const double identity = d == e ? 1.0 : 0.0;
+                point.hessian[(3 * atoms[p] + d) * 9 + (3 * atoms[r] + e)] +=
+                    dq[a] * sign * (identity - unit[d] * unit[e]) / q[a];
+              }
+            }
+          }
+        }
+      }
+      point.fulfilled = point.fulfilled | Request::kHessian;
+      point.hessianSource = HessianSource::kAnalytic;
+    }
+    return Status::kOk;
+  }
+
+  std::size_t calls = 0;
+
+ private:
+  double Distance(std::span<const double> coordinates, std::size_t i, std::size_t j) const {
+    double sum = 0.0;
+    for (std::size_t d = 0; d < 3; ++d) {
+      const double difference = coordinates[3 * i + d] - coordinates[3 * j + d];
+      sum += difference * difference;
+    }
+    return std::sqrt(sum);
+  }
+
+  std::array<double, 2> Derivative(double q0, double q1) const {
+    // A central difference of the function, which keeps this test surface
+    // independent of each oracle's analytic gradient code.
+    constexpr double kStep = 1e-6;
+    return {(function_(q0 + kStep, q1) - function_(q0 - kStep, q1)) / (2.0 * kStep),
+            (function_(q0, q1 + kStep) - function_(q0, q1 - kStep)) / (2.0 * kStep)};
+  }
+
+  Function function_;
+  HessianFunction hessian_;
+};
+
+/// A three-atom geometry with the two leading bonds set and a fixed angle.
+std::vector<double> ThreeAtomGeometry(double firstBond, double secondBond) {
+  constexpr double kAngle = 104.5 * std::numbers::pi / 180.0;
+  return {0.0,
+          0.0,
+          0.0,
+          firstBond,
+          0.0,
+          0.0,
+          firstBond + secondBond * std::cos(kAngle),
+          secondBond * std::sin(kAngle),
+          0.0};
+}
+
+/// The two leading bond lengths of a three-atom geometry.
+std::array<double, 2> Bonds(std::span<const double> coordinates) {
+  auto distance = [coordinates](std::size_t i, std::size_t j) {
+    double sum = 0.0;
+    for (std::size_t d = 0; d < 3; ++d) {
+      const double difference = coordinates[3 * i + d] - coordinates[3 * j + d];
+      sum += difference * difference;
+    }
+    return std::sqrt(sum);
+  };
+  return {distance(0, 1), distance(1, 2)};
+}
+
+/// The surface's analytic Hessian at the start, for the exact-start path.
+std::vector<double> StartHessian(Surface& surface, std::span<const double> start) {
+  SurfacePoint point;
+  std::string message;
+  EXPECT_EQ(surface.Evaluate(start, Request::kEnergy | Request::kHessian, point, message),
+            Status::kOk)
+      << message;
+  EXPECT_TRUE(HasRequest(point.fulfilled, Request::kHessian));
+  return point.hessian;
+}
+
+double LargestForce(std::span<const double> gradient) {
+  double largest = 0.0;
+  for (double value : gradient) {
+    largest = std::max(largest, std::abs(value));
+  }
+  return largest;
+}
+
+TEST(Optimizer, ProfilesCarryTheDesignBars) {
+  const OptimizationProfile normal = NormalProfile();
+  EXPECT_DOUBLE_EQ(normal.maxForce, 4.5e-4);
+  EXPECT_DOUBLE_EQ(normal.rmsForce, 3.0e-4);
+  EXPECT_DOUBLE_EQ(normal.maxStep, 1.8e-3);
+  EXPECT_DOUBLE_EQ(normal.rmsStep, 1.2e-3);
+  EXPECT_DOUBLE_EQ(normal.energyChange, 1e-6);
+  const OptimizationProfile tight = TightProfile();
+  EXPECT_DOUBLE_EQ(tight.maxForce, 1.5e-5);
+  EXPECT_DOUBLE_EQ(tight.rmsForce, 1.0e-5);
+  EXPECT_DOUBLE_EQ(tight.maxStep, 6.0e-5);
+  EXPECT_DOUBLE_EQ(tight.rmsStep, 4.0e-5);
+  EXPECT_DOUBLE_EQ(tight.energyChange, 1e-8);
+}
+
+TEST(Optimizer, MinimisesTheRosenbrockBonds) {
+  BondFunctionSurface surface(
+      [](double q0, double q1) {
+        const double residual = q1 - q0 * q0;
+        return 100.0 * residual * residual + (1.0 - q0) * (1.0 - q0);
+      },
+      [](double q0, double q1) {
+        return std::array<double, 4>{-400.0 * (q1 - q0 * q0) + 800.0 * q0 * q0 + 2.0,
+                                     -400.0 * q0, -400.0 * q0, 200.0};
+      });
+  const std::vector<int> atomicNumbers = {6, 6, 6};
+  const std::vector<double> start = ThreeAtomGeometry(0.8, 0.7);
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kRedundantInternal;
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk)
+      << result.message << "; final max force " << result.trajectory.back().maxForce
+      << ", rows " << result.trajectory.size();
+  const std::array<double, 2> bonds = Bonds(result.coordinates);
+  EXPECT_NEAR(bonds[0], 1.0, 1e-6);
+  EXPECT_NEAR(bonds[1], 1.0, 1e-6);
+  EXPECT_NEAR(result.energy, 0.0, 1e-12);
+  RecordProperty("rosenbrock_steps", std::to_string(result.trajectory.size() - 1));
+  RecordProperty("rosenbrock_surface_calls", std::to_string(result.surfaceCalls));
+}
+
+TEST(Optimizer, MinimisesTheMorseTriatomic) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter surface(morse, 9);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  std::vector<double> start = morse.ReferenceGeometry();
+  for (double& value : start) {
+    value *= 1.1;  // a uniformly stretched start
+  }
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kRedundantInternal;
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_NEAR(result.energy, morse.MinimumEnergy(), 1e-8);
+  RecordProperty("morse_steps", std::to_string(result.trajectory.size() - 1));
+  RecordProperty("morse_surface_calls", std::to_string(result.surfaceCalls));
+}
+
+TEST(Optimizer, MinimisesTheMorseTriatomicFromAnAnalyticHessian) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter surface(morse, 9);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  std::vector<double> start = morse.ReferenceGeometry();
+  for (double& value : start) {
+    value *= 1.1;
+  }
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kRedundantInternal;
+  options.initialHessian = StartHessian(surface, start);
+  ASSERT_EQ(options.initialHessian.size(), 81U);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  ASSERT_FALSE(result.trajectory.empty());
+  EXPECT_EQ(result.trajectory.front().hessianSource, HessianSource::kAnalytic);
+  EXPECT_NEAR(result.energy, morse.MinimumEnergy(), 1e-8);
+  RecordProperty("morse_analytic_steps", std::to_string(result.trajectory.size() - 1));
+}
+
+TEST(Optimizer, MinimisesTheLennardJonesClusters) {
+  {
+    const testing::LennardJonesCluster cluster = testing::LennardJonesCluster::Seven();
+    ModelAdapter surface(cluster, cluster.Dimension());
+    const std::vector<int> atomicNumbers(cluster.AtomCount(), 6);
+    OptimizerOptions options;
+    options.coordinates = CoordinateSystem::kCartesian;
+    options.maxIterations = 2000;
+    options.initialHessian = StartHessian(surface, cluster.Positions());
+    const OptimizationResult result =
+        Optimize(surface, cluster.Positions(), atomicNumbers, options);
+    ASSERT_EQ(result.status, Status::kOk) << result.message;
+    EXPECT_NEAR(result.energy, -16.505384, 1e-5);
+    RecordProperty("lj7_steps", std::to_string(result.trajectory.size() - 1));
+    RecordProperty("lj7_surface_calls", std::to_string(result.surfaceCalls));
+  }
+  {
+    const testing::LennardJonesCluster cluster = testing::LennardJonesCluster::Thirteen();
+    ModelAdapter surface(cluster, cluster.Dimension());
+    const std::vector<int> atomicNumbers(cluster.AtomCount(), 6);
+    OptimizerOptions options;
+    options.coordinates = CoordinateSystem::kCartesian;
+    options.maxIterations = 2000;
+    options.initialHessian = StartHessian(surface, cluster.Positions());
+    const OptimizationResult result =
+        Optimize(surface, cluster.Positions(), atomicNumbers, options);
+    ASSERT_EQ(result.status, Status::kOk) << result.message;
+    EXPECT_NEAR(result.energy, -44.326801, 1e-5);
+    RecordProperty("lj13_steps", std::to_string(result.trajectory.size() - 1));
+    RecordProperty("lj13_surface_calls", std::to_string(result.surfaceCalls));
+  }
+}
+
+TEST(Optimizer, DiagnosesAWrongGradient) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter inner(morse, 9);
+  SignFlippedSurface surface(inner);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  std::vector<double> start = morse.ReferenceGeometry();
+  for (double& value : start) {
+    value *= 1.1;
+  }
+  OptimizerOptions options;
+  options.coordinates = CoordinateSystem::kRedundantInternal;
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  EXPECT_EQ(result.status, Status::kSurfaceFailed);
+  EXPECT_EQ(result.reason, FailureReason::kSurfaceGradientInconsistent);
+  EXPECT_FALSE(result.message.empty());
+}
+
+TEST(Optimizer, AStartThatDidNotConvergeIsASurfaceFailure) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter inner(morse, 9);
+  NeverConvergedSurface surface(inner, false);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = morse.ReferenceGeometry();
+  OptimizerOptions options;
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  EXPECT_EQ(result.status, Status::kSurfaceFailed);
+  EXPECT_EQ(result.reason, FailureReason::kSurfaceNotConverged);
+}
+
+TEST(Optimizer, AnUnconvergedTrialIsRejectedAndRetried) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter inner(morse, 9);
+  NeverConvergedSurface surface(inner, true);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  std::vector<double> start = morse.ReferenceGeometry();
+  for (double& value : start) {
+    value *= 1.1;
+  }
+  OptimizerOptions options;
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  EXPECT_EQ(result.status, Status::kSurfaceFailed);
+  EXPECT_EQ(result.reason, FailureReason::kSurfaceNotConverged);
+  EXPECT_GE(surface.calls, 4U);  // the start plus three retries
+}
+
+TEST(Optimizer, RefusesTheUnservedModes) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter surface(morse, 9);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = morse.ReferenceGeometry();
+  {
+    OptimizerOptions options;
+    options.target = Target::kTransitionState;
+    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+    EXPECT_EQ(result.status, Status::kUnsupported);
+  }
+  {
+    OptimizerOptions options;
+    options.coordinates = CoordinateSystem::kTric;
+    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+    EXPECT_EQ(result.status, Status::kUnsupported);
+  }
+}
+
+}  // namespace
+}  // namespace procrustics
