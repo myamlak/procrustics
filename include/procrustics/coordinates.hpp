@@ -1,0 +1,173 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "procrustics/status.hpp"
+
+/// \file
+/// Redundant primitive internal coordinates: construction, values, the Wilson
+/// B matrix, the metric and the back-transformation.
+/// \ingroup procrustics-coordinates
+
+namespace procrustics {
+
+/// The kinds of primitive internal coordinate.
+///
+/// The set follows Peng (1996) and Bakken and Helgaker (2002): every bond the
+/// covalent-radius rule recognises, one auxiliary bond between each pair of
+/// fragments, every valence angle (with a pair of smooth linear-bend
+/// coordinates replacing an angle above 175 degrees), and every dihedral about
+/// a bond. Out-of-plane coordinates are not built; the dihedrals already span
+/// planar centres in the redundant set.
+/// \ingroup procrustics-coordinates
+enum class PrimitiveKind : std::uint8_t {
+  /// A bond length, in Bohr.
+  kBond = 0,
+  /// An auxiliary bond length connecting two fragments, in Bohr.
+  kInterFragmentBond,
+  /// A valence angle, in radians.
+  kAngle,
+  /// The first component of a linear-bend pair, e_1 . (u + v).
+  kLinearBendX,
+  /// The second component of a linear-bend pair, e_2 . (u + v).
+  kLinearBendY,
+  /// A dihedral angle, in radians, wrapped into (-pi, pi].
+  kDihedral,
+};
+
+/// One primitive internal coordinate.
+/// \ingroup procrustics-coordinates
+struct Primitive {
+  /// The kind of coordinate.
+  PrimitiveKind kind = PrimitiveKind::kBond;
+  /// The atoms it involves; unused trailing entries are zero. A bond uses
+  /// two, an angle and a linear bend three (i-j-k with j the centre), a
+  /// dihedral four.
+  std::array<std::size_t, 4> atoms{};
+  /// For a linear bend, the fixed perpendicular direction e the component
+  /// projects onto; zero for every other kind.
+  std::array<double, 3> reference{};
+};
+
+/// What one back-transformation did.
+/// \ingroup procrustics-coordinates
+struct BackTransformReport {
+  /// Iterations taken.
+  std::size_t iterations = 0;
+  /// The projected residual ||B B^T G^- (q_target - q(x))||, the quantity the
+  /// iteration drives below its tolerance. The raw residual is generally
+  /// non-zero in a redundant set and is recorded only.
+  double projectedResidual = 0.0;
+  /// The raw residual ||q(x) - q_target|| at the returned geometry.
+  double rawResidual = 0.0;
+  /// True when the iteration did not converge and the first-order step was
+  /// taken instead; the caller should treat the step as approximate.
+  bool fellBackToFirstOrder = false;
+};
+
+/// The metric quantities of one geometry.
+///
+/// Matrices are flat and row-major: wilsonB is nPrim x 3N, generalisedInverse
+/// is nPrim x nPrim, and delocalised is nPrim x activeCount (each column an
+/// eigenvector of G = B B^T with a non-zero eigenvalue).
+/// \ingroup procrustics-coordinates
+struct InternalMetric {
+  /// The Wilson B matrix, nPrim x 3N, row-major.
+  std::vector<double> wilsonB;
+  /// The generalised inverse of G = B B^T, nPrim x nPrim, row-major.
+  std::vector<double> generalisedInverse;
+  /// The delocalised basis U (Baker 1996), nPrim x activeCount, row-major.
+  std::vector<double> delocalised;
+  /// The number of columns of delocalised: the rank of G under its relative
+  /// eigenvalue cut.
+  std::size_t activeCount = 0;
+};
+
+/// Redundant primitive internal coordinates for one connectivity.
+///
+/// The primitive set is built once from a start geometry and should be
+/// rebuilt when a bond forms or breaks. Every value, derivative and metric is
+/// evaluated at the geometry the caller passes.
+///
+/// Coordinates are Cartesian, in Bohr, atom-major: entry 3*i + d is direction
+/// d of atom i, and the caller's atom order is preserved everywhere.
+/// \ingroup procrustics-coordinates
+class InternalCoordinates {
+ public:
+  /// Builds the primitive set and connectivity for one geometry.
+  ///
+  /// The connectivity rule is the family's: atoms i and j are bonded when
+  /// their distance is at most the sum of their single-bond covalent radii
+  /// plus 0.3 Angstrom. Disconnected fragments are joined by the closest pair
+  /// of atoms between them, repeated until the graph is connected; those
+  /// auxiliary bonds are marked PrimitiveKind::kInterFragmentBond.
+  ///
+  /// \param atomicNumbers One atomic number per atom, at least one.
+  /// \param coordinates 3N Cartesian coordinates in Bohr.
+  /// \param coordinatesOut Receives the primitive set on success.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns Status::kOk on success; Status::kInvalidArgument when the sizes
+  /// disagree or an atom coincides with another; Status::kUnsupported when an
+  /// element has no covalent radius in the library's table.
+  static Status Create(std::span<const int> atomicNumbers, std::span<const double> coordinates,
+                       InternalCoordinates& coordinatesOut, std::string& message);
+
+  /// The number of atoms.
+  /// \returns The atom count the coordinates were built for.
+  std::size_t AtomCount() const noexcept;
+
+  /// The number of primitive coordinates.
+  /// \returns The size of the primitive set.
+  std::size_t PrimitiveCount() const noexcept;
+
+  /// The primitive set.
+  /// \returns A view of the primitives, in construction order.
+  std::span<const Primitive> Primitives() const noexcept;
+
+  /// The primitive values at one geometry.
+  /// \param coordinates 3N Cartesian coordinates in Bohr.
+  /// \returns The value of every primitive, in primitive order.
+  std::vector<double> Values(std::span<const double> coordinates) const;
+
+  /// The difference to - from, with dihedral differences wrapped into
+  /// (-pi, pi].
+  /// \param to The later values.
+  /// \param from The earlier values.
+  /// \returns The wrapped difference vector.
+  std::vector<double> Difference(std::span<const double> to,
+                                 std::span<const double> from) const;
+
+  /// The metric quantities at one geometry.
+  /// \param coordinates 3N Cartesian coordinates in Bohr.
+  /// \returns B, G^- and the delocalised basis.
+  InternalMetric Metric(std::span<const double> coordinates) const;
+
+  /// The internal gradient g_q = G^- B g_x.
+  /// \param metric The metric at the same geometry.
+  /// \param cartesianGradient The Cartesian gradient, 3N values.
+  /// \returns The internal gradient, nPrim values (in primitive space).
+  std::vector<double> ToInternalGradient(const InternalMetric& metric,
+                                         std::span<const double> cartesianGradient) const;
+
+  /// Transforms an internal step into Cartesian coordinates, iterating
+  /// x_{k+1} = x_k + B^T G^- (q_target - q(x_k)) until the projected residual
+  /// is below 1e-10 or the fallback rule fires.
+  /// \param coordinates The geometry the step starts from, 3N values.
+  /// \param internalStep The desired internal displacement, nPrim values.
+  /// \param report Receives the iteration count and both residuals.
+  /// \returns The new Cartesian coordinates.
+  std::vector<double> BackTransform(std::span<const double> coordinates,
+                                    std::span<const double> internalStep,
+                                    BackTransformReport& report) const;
+
+ private:
+  std::vector<int> atomicNumbers_;
+  std::vector<Primitive> primitives_;
+};
+
+}  // namespace procrustics
