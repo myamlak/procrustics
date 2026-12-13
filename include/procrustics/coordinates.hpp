@@ -147,7 +147,6 @@ class InternalCoordinates {
   /// \returns B, G^- and the delocalised basis.
   InternalMetric Metric(std::span<const double> coordinates) const;
 
-
   /// The internal gradient g_q = G^- B g_x.
   /// \param metric The metric at the same geometry.
   /// \param cartesianGradient The Cartesian gradient, 3N values.

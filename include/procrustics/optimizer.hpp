@@ -42,8 +42,6 @@ enum class Target : std::uint8_t {
 ///
 /// Forces are measured on the rigid-body-projected Cartesian gradient, steps
 /// on the Cartesian step, so the same bars judge every coordinate system.
-/// Forces are measured on the rigid-body-projected Cartesian gradient, steps
-/// on the Cartesian step, so the same bars judge every coordinate system.
 /// A point whose largest force is a hundred times below its bar ends the run
 /// even when the step and energy tests have not passed, so a converged
 /// optimisation does not take an extra step because the last one was large.
