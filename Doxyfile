@@ -1,6 +1,6 @@
 PROJECT_NAME           = procrustics
 PROJECT_BRIEF          = "Geometry optimisation and vibrational analysis"
-PROJECT_NUMBER         = 0.2.0
+PROJECT_NUMBER         = 0.3.0
 OUTPUT_DIRECTORY       = build/doxygen
 HTML_OUTPUT            = html
 INPUT                  = include/procrustics docs/mainpage.md

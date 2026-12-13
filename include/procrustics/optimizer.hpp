@@ -1,0 +1,198 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "procrustics/status.hpp"
+#include "procrustics/surface.hpp"
+
+/// \file
+/// Geometry optimisation: the minimiser, its convergence profiles and its
+/// result records.
+/// \ingroup procrustics-optimizer
+
+namespace procrustics {
+
+/// The coordinate system the minimiser steps in.
+/// \ingroup procrustics-optimizer
+enum class CoordinateSystem : std::uint8_t {
+  /// Cartesian steps with the rigid-body motions projected out.
+  kCartesian = 0,
+  /// Delocalised redundant internal coordinates (the design's default for
+  /// molecules).
+  kRedundantInternal = 1,
+  /// Translation-rotation internal coordinates; not served yet.
+  kTric = 2,
+};
+
+/// What the optimiser is looking for.
+/// \ingroup procrustics-optimizer
+enum class Target : std::uint8_t {
+  /// A minimum: every curvature positive.
+  kMinimum = 0,
+  /// A first-order saddle; not served yet.
+  kTransitionState = 1,
+};
+
+/// A convergence profile: the bars that end an optimisation.
+///
+/// Forces are measured on the rigid-body-projected Cartesian gradient, steps
+/// on the Cartesian step, so the same bars judge every coordinate system.
+/// \ingroup procrustics-optimizer
+struct OptimizationProfile {
+  /// Largest component of the projected Cartesian gradient, Eh/Bohr.
+  double maxForce = 0.0;
+  /// Root-mean-square of the projected Cartesian gradient, Eh/Bohr.
+  double rmsForce = 0.0;
+  /// Largest Cartesian step component, Bohr.
+  double maxStep = 0.0;
+  /// Root-mean-square Cartesian step, Bohr.
+  double rmsStep = 0.0;
+  /// Absolute energy change of the last step, Hartree.
+  double energyChange = 0.0;
+};
+
+/// The default profile: Gaussian's `Tight` bars.
+/// \returns The profile a plain optimisation uses when none is chosen.
+/// \ingroup procrustics-optimizer
+OptimizationProfile DefaultProfile() noexcept;
+
+/// The tight profile: Gaussian's `VeryTight` bars. The library's default,
+/// because an optimisation is nearly always followed by a frequency run and
+/// the harmonic projection needs a stationary point.
+/// \returns The tight profile.
+/// \ingroup procrustics-optimizer
+OptimizationProfile TightProfile() noexcept;
+
+/// Why an optimisation ended without converging.
+/// \ingroup procrustics-optimizer
+enum class FailureReason : std::uint8_t {
+  /// Converged; no failure.
+  kNone = 0,
+  /// The iteration budget was spent.
+  kStepLimit,
+  /// The trust radius reached its floor with a surface whose gradient a
+  /// finite-difference check finds consistent: the model cannot proceed.
+  kTrustCollapse,
+  /// The step kept failing near the floor and a central difference of the
+  /// energy along the step disagrees with the gradient: the surface is the
+  /// problem, not the model.
+  kSurfaceGradientInconsistent,
+  /// The surface refused to converge at the geometries the optimiser needed.
+  kSurfaceNotConverged,
+  /// The surface failed outright.
+  kSurfaceFailed,
+  /// The surface did not produce the gradient the optimiser asked for.
+  kUnsupportedRequest,
+};
+
+/// One row of an optimisation's history.
+///
+/// Every accepted and rejected point is recorded; the norms are those of the
+/// convergence test, and the back-transformation fields say how the step was
+/// realised in Cartesian coordinates.
+/// \ingroup procrustics-optimizer
+struct OptimizationStep {
+  /// Energy at the point, Hartree.
+  double energy = 0.0;
+  /// Largest projected Cartesian gradient component, Eh/Bohr.
+  double maxForce = 0.0;
+  /// Root-mean-square projected Cartesian gradient, Eh/Bohr.
+  double rmsForce = 0.0;
+  /// Largest Cartesian step component of the last accepted step, Bohr.
+  double maxStep = 0.0;
+  /// Root-mean-square Cartesian step of the last accepted step, Bohr.
+  double rmsStep = 0.0;
+  /// The trust radius at the point, in the step coordinate's norm.
+  double trustRadius = 0.0;
+  /// The energy change the model predicted for the last step, Hartree.
+  double predictedChange = 0.0;
+  /// The energy change the last step produced, Hartree.
+  double actualChange = 0.0;
+  /// Whether the step that reached this point was rejected and retaken.
+  bool rejected = false;
+  /// Whether the Hessian update was skipped (the curvature pair failed the
+  /// positivity test).
+  bool updateSkipped = false;
+  /// Internal steps: the back-transformation's iterations.
+  std::size_t backTransformIterations = 0;
+  /// Internal steps: the projected residual the back-transformation reached.
+  double backTransformResidual = 0.0;
+  /// Internal steps: whether the back-transformation fell back to its first
+  /// order step.
+  bool backTransformFallback = false;
+  /// The surface's own identifier for the point, copied from the evaluation.
+  std::uint64_t fingerprint = 0;
+  /// Where the Hessian used at this point came from.
+  HessianSource hessianSource = HessianSource::kModel;
+  /// Negative eigenvalues of the model Hessian in the step basis.
+  std::size_t negativeEigenvalues = 0;
+};
+
+/// The outcome of one optimisation. A failure is a value with a reason and a
+/// message, not an exception: the history is the diagnosis.
+/// \ingroup procrustics-optimizer
+struct OptimizationResult {
+  /// Status::kOk when converged; kNotConverged (step limit, trust collapse)
+  /// or kSurfaceFailed (the surface's own failure) otherwise; kInvalidArgument
+  /// and kUnsupported for a refused call.
+  Status status = Status::kOk;
+  /// The failure reason; kNone when converged.
+  FailureReason reason = FailureReason::kNone;
+  /// A human-readable explanation on a non-ok status.
+  std::string message;
+  /// The final coordinates, in the caller's atom order.
+  std::vector<double> coordinates;
+  /// Energy at the final point, Hartree.
+  double energy = 0.0;
+  /// Every step the optimiser took, accepted and rejected, in order.
+  std::vector<OptimizationStep> trajectory;
+  /// The number of Surface::Evaluate calls, the counted cost.
+  std::size_t surfaceCalls = 0;
+};
+
+/// What the minimiser may be told to do.
+/// \ingroup procrustics-optimizer
+struct OptimizerOptions {
+  /// The coordinate system to step in.
+  CoordinateSystem coordinates = CoordinateSystem::kRedundantInternal;
+  /// The stationary point to find.
+  Target target = Target::kMinimum;
+  /// The convergence bars.
+  OptimizationProfile profile = TightProfile();
+  /// The iteration budget.
+  std::size_t maxIterations = 200;
+  /// The initial trust radius, in the step coordinate's norm.
+  double trustRadius = 0.3;
+  /// An initial Cartesian Hessian, 3N x 3N row-major in Eh/Bohr^2; empty
+  /// means the internal model Hessian (or the identity in Cartesian steps).
+  std::vector<double> initialHessian;
+};
+
+/// Minimises a surface from a start geometry.
+///
+/// Restricted-step rational function optimisation (RFO) with BFGS updates in
+/// delocalised redundant internal coordinates by default, and the same step
+/// with the rigid-body motions projected out in Cartesian coordinates. The
+/// convergence test is on the projected Cartesian gradient and the Cartesian
+/// step, so the result is coordinate-system independent.
+///
+/// \param surface What answers energies and gradients. It is evaluated at the
+/// start and once per trial step; a trial whose computation did not converge
+/// is rejected, the trust radius shrinks, and the retry is recorded, until
+/// the retry floor is reached.
+/// \param start The start geometry, 3N Cartesian coordinates in Bohr, in the
+/// caller's atom order.
+/// \param atomicNumbers One atomic number per atom, at least one.
+/// \param options The step controls.
+/// \returns The result: the status, the reason, the final geometry, the
+/// energy and the full trajectory.
+/// \ingroup procrustics-optimizer
+OptimizationResult Optimize(Surface& surface, std::span<const double> start,
+                            std::span<const int> atomicNumbers, const OptimizerOptions& options);
+
+}  // namespace procrustics

@@ -25,6 +25,9 @@ of atom i), and the caller's atom order is never permuted.
 @brief Redundant primitive internal coordinates, the B matrix, the metric and
 the back-transformation.
 
+@defgroup procrustics-optimizer Geometry optimisation
+@brief The minimiser, its convergence profiles and its result records.
+
 ## Versioning
 
 Semantic Versioning, with the version identifier in `CMakeLists.txt` and the
