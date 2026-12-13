@@ -146,6 +146,14 @@ TEST(SymmetricEigenTest, RandomMatricesMeetTheResidualAndOrthogonalityBars) {
 
 TEST(SymmetricEigenTest, TinyClosedForms) {
   {
+    std::vector<double> a;
+    std::vector<double> values;
+    std::vector<double> vectors;
+    ASSERT_TRUE(SymmetricEigen(a, 0, values, vectors));
+    EXPECT_TRUE(values.empty());
+    EXPECT_TRUE(vectors.empty());
+  }
+  {
     std::vector<double> a{4.0};
     std::vector<double> values;
     std::vector<double> vectors;
@@ -262,6 +270,26 @@ TEST(SymmetricEigenTest, ClusteredEigenvaluesAreResolved) {
   EXPECT_NEAR(values[2], 1.0 + 2e-12, 1e-14);
   EXPECT_NEAR(values[3], 5.0, 1e-13);
   EXPECT_LE(Residual(a, values, vectors, kOrder), 1e-12 * MaxAbs(a));
+}
+
+TEST(SymmetricEigenTest, MixedMagnitudesKeepTheBars) {
+  // Diagonal scaling of a random symmetric matrix: entries from 1e-6 to 1e6
+  // in one matrix, the dynamic range a surface's coordinates can produce.
+  constexpr std::size_t kOrder = 8;
+  std::vector<double> a = RandomSymmetric(kOrder, 2024);
+  for (std::size_t i = 0; i < kOrder; ++i) {
+    for (std::size_t j = 0; j < kOrder; ++j) {
+      const int exponent = static_cast<int>((i + j) % 7) - 3;
+      a[i * kOrder + j] *= std::pow(10.0, exponent);
+    }
+  }
+  std::vector<double> work = a;
+  std::vector<double> values;
+  std::vector<double> vectors;
+  ASSERT_TRUE(SymmetricEigen(work, kOrder, values, vectors));
+  EXPECT_LE(Residual(a, values, vectors, kOrder), 1e-12 * MaxAbs(a));
+  EXPECT_LE(OrthogonalityDefect(vectors, kOrder), 1e-13);
+  EXPECT_TRUE(std::is_sorted(values.begin(), values.end()));
 }
 
 TEST(SymmetricEigenTest, CrossChecksWithinAnIndependentAlgorithm) {

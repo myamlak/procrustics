@@ -143,9 +143,19 @@ class InternalCoordinates {
                                  std::span<const double> from) const;
 
   /// The metric quantities at one geometry.
+  ///
+  /// A non-finite geometry is refused rather than propagated into the
+  /// eigen-decomposition, and a finite geometry whose metric defeats the
+  /// eigensolver's iteration budget is a numerical breakdown reported as
+  /// such.
   /// \param coordinates 3N Cartesian coordinates in Bohr.
-  /// \returns B, G^- and the delocalised basis.
-  InternalMetric Metric(std::span<const double> coordinates) const;
+  /// \param metric Receives B, G^- and the delocalised basis on success.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns Status::kOk; Status::kInvalidArgument when a coordinate is not
+  /// finite; Status::kNotConverged when the metric's eigen-decomposition does
+  /// not converge.
+  Status Metric(std::span<const double> coordinates, InternalMetric& metric,
+                std::string& message) const;
 
   /// The internal gradient g_q = G^- B g_x.
   /// \param metric The metric at the same geometry.
@@ -160,10 +170,14 @@ class InternalCoordinates {
   /// \param coordinates The geometry the step starts from, 3N values.
   /// \param internalStep The desired internal displacement, nPrim values.
   /// \param report Receives the iteration count and both residuals.
-  /// \returns The new Cartesian coordinates.
-  std::vector<double> BackTransform(std::span<const double> coordinates,
-                                    std::span<const double> internalStep,
-                                    BackTransformReport& report) const;
+  /// \param out Receives the new Cartesian coordinates on success.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns Status::kOk; Status::kInvalidArgument for a non-finite input;
+  /// otherwise the status of the metric evaluation that failed inside the
+  /// iteration (its message travels with it).
+  Status BackTransform(std::span<const double> coordinates,
+                       std::span<const double> internalStep, BackTransformReport& report,
+                       std::vector<double>& out, std::string& message) const;
 
  private:
   std::vector<int> atomicNumbers_;

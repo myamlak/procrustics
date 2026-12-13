@@ -203,6 +203,7 @@ struct RfoStep {
   std::vector<double> step;
   double predicted = 0.0;
   std::size_t negative = 0;
+  bool ok = true;  ///< Every eigen-decomposition it rests on converged.
 };
 
 /// The restricted-step rational function optimisation step.
@@ -221,7 +222,10 @@ RfoStep RestrictedStep(const std::vector<double>& hessian, const std::vector<dou
   std::vector<double> matrix = hessian;
   std::vector<double> eigenvalues;
   std::vector<double> eigenvectors;
-  internal::SymmetricEigen(matrix, n, eigenvalues, eigenvectors);
+  if (!internal::SymmetricEigen(matrix, n, eigenvalues, eigenvectors)) {
+    out.ok = false;
+    return out;
+  }
   for (double eigenvalue : eigenvalues) {
     if (eigenvalue < 0.0) {
       ++out.negative;
@@ -248,7 +252,10 @@ RfoStep RestrictedStep(const std::vector<double>& hessian, const std::vector<dou
   }
   std::vector<double> augmentedValues;
   std::vector<double> augmentedVectors;
-  internal::SymmetricEigen(augmentedMatrix, augmented, augmentedValues, augmentedVectors);
+  if (!internal::SymmetricEigen(augmentedMatrix, augmented, augmentedValues, augmentedVectors)) {
+    out.ok = false;
+    return out;
+  }
   const double last = augmentedVectors[n * augmented + 0];
   if (std::abs(last) > 1e-300) {
     for (std::size_t i = 0; i < n; ++i) {
@@ -333,6 +340,7 @@ struct HessianEigen {
   std::vector<double> values;
   std::vector<double> vectors;  // columns
   std::size_t negative = 0;
+  bool ok = true;  ///< The decomposition converged.
 };
 
 /// Eigen-decomposition of a step-basis Hessian, with its negative count.
@@ -343,7 +351,10 @@ struct HessianEigen {
 HessianEigen Decompose(const std::vector<double>& hessian, std::size_t n) {
   HessianEigen out;
   std::vector<double> matrix = hessian;
-  internal::SymmetricEigen(matrix, n, out.values, out.vectors);
+  out.ok = internal::SymmetricEigen(matrix, n, out.values, out.vectors);
+  if (!out.ok) {
+    return out;
+  }
   double largest = 1.0;
   for (double value : out.values) {
     largest = std::max(largest, std::abs(value));
@@ -400,7 +411,10 @@ RfoStep SaddleStep(const HessianEigen& eigen, const std::vector<double>& gradien
   }
   std::vector<double> augmentedValues;
   std::vector<double> augmentedVectors;
-  internal::SymmetricEigen(augmented, m + 1, augmentedValues, augmentedVectors);
+  if (!internal::SymmetricEigen(augmented, m + 1, augmentedValues, augmentedVectors)) {
+    out.ok = false;
+    return out;
+  }
   const double shiftMin = augmentedValues[0];
   const double shiftMax = 0.5 * w[followed] +
                           0.5 * std::sqrt(w[followed] * w[followed] +
@@ -569,6 +583,12 @@ bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
 
 namespace {
 
+/// Whether every value is finite.
+bool AllFinite(std::span<const double> values) {
+  return std::all_of(values.begin(), values.end(),
+                     [](double value) { return std::isfinite(value); });
+}
+
 /// The exact internal Hessian of a caller-supplied Cartesian Hessian at a
 /// generally non-stationary geometry.
 ///
@@ -577,11 +597,16 @@ namespace {
 /// from the caller's Hessian (g_x +- H dx), and central differences of it,
 /// projected back on U, give the internal Hessian. Paid once per call: two
 /// metric evaluations per active direction.
-std::vector<double> InternalHessianFromCartesian(const InternalCoordinates& internals,
-                                                 std::span<const double> coordinates,
-                                                 std::span<const double> cartesianGradient,
-                                                 std::span<const double> cartesianHessian) {
-  const InternalMetric metric = internals.Metric(coordinates);
+Status InternalHessianFromCartesian(const InternalCoordinates& internals,
+                                    std::span<const double> coordinates,
+                                    std::span<const double> cartesianGradient,
+                                    std::span<const double> cartesianHessian,
+                                    std::vector<double>& out, std::string& message) {
+  InternalMetric metric;
+  Status metricStatus = internals.Metric(coordinates, metric, message);
+  if (metricStatus != Status::kOk) {
+    return metricStatus;
+  }
   const std::size_t n = internals.PrimitiveCount();
   const std::size_t dimension = coordinates.size();
   const std::size_t active = metric.activeCount;
@@ -596,7 +621,12 @@ std::vector<double> InternalHessianFromCartesian(const InternalCoordinates& inte
       }
       shifted[i] = sum;
     }
-    return internals.ToInternalGradient(internals.Metric(at), shifted);
+    InternalMetric shiftedMetric;
+    metricStatus = internals.Metric(at, shiftedMetric, message);
+    if (metricStatus != Status::kOk) {
+      return std::vector<double>{};
+    }
+    return internals.ToInternalGradient(shiftedMetric, shifted);
   };
   std::vector<double> forward(coordinates.begin(), coordinates.end());
   std::vector<double> backward(coordinates.begin(), coordinates.end());
@@ -618,7 +648,13 @@ std::vector<double> InternalHessianFromCartesian(const InternalCoordinates& inte
       backward[i] = coordinates[i] - displacement;
     }
     const std::vector<double> plus = internalGradientAt(forward);
+    if (metricStatus != Status::kOk) {
+      return metricStatus;
+    }
     const std::vector<double> minus = internalGradientAt(backward);
+    if (metricStatus != Status::kOk) {
+      return metricStatus;
+    }
     for (std::size_t l = 0; l < active; ++l) {
       double sum = 0.0;
       for (std::size_t r = 0; r < n; ++r) {
@@ -648,7 +684,8 @@ std::vector<double> InternalHessianFromCartesian(const InternalCoordinates& inte
       transformed[a * n + b] = sum;
     }
   }
-  return transformed;
+  out = std::move(transformed);
+  return Status::kOk;
 }
 
 }  // namespace
@@ -696,7 +733,15 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   auto evaluate = [&](std::span<const double> at, SurfacePoint& into) {
     into = SurfacePoint{};
     text.clear();
-    return callEffective(at, Request::kEnergy | Request::kGradient, into, text);
+    const Status called =
+        callEffective(at, Request::kEnergy | Request::kGradient, into, text);
+    if (called == Status::kOk &&
+        (!std::isfinite(into.energy) ||
+         (HasRequest(into.fulfilled, Request::kGradient) && !AllFinite(into.gradient)))) {
+      text = "the surface returned a non-finite energy or gradient";
+      return Status::kSurfaceFailed;
+    }
+    return called;
   };
 
   SurfacePoint point;
@@ -745,6 +790,12 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     result.coordinates = coordinates;
     return result;
   }
+  if (!options.initialHessian.empty() && !AllFinite(options.initialHessian)) {
+    result.status = Status::kInvalidArgument;
+    result.message = "the initial Hessian is not finite";
+    result.coordinates = coordinates;
+    return result;
+  }
   std::vector<double> finiteDifferenceStartHessian;
   if (saddle && options.initialHessian.empty()) {
     SurfacePoint hessianPoint;
@@ -757,6 +808,13 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       result.reason = FailureReason::kUnsupportedRequest;
       result.message =
           "a transition-state search needs a start Hessian and the surface serves none";
+      result.coordinates = coordinates;
+      return result;
+    }
+    if (!AllFinite(hessianPoint.hessian)) {
+      result.status = Status::kSurfaceFailed;
+      result.reason = FailureReason::kSurfaceFailed;
+      result.message = "the surface returned a non-finite start Hessian";
       result.coordinates = coordinates;
       return result;
     }
@@ -774,7 +832,15 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     if (startHessian.empty()) {
       hessian = ModelHessian(internals, atomicNumbers, coordinates);
     } else {
-      hessian = InternalHessianFromCartesian(internals, coordinates, point.gradient, startHessian);
+      std::string transformMessage;
+      const Status transformed = InternalHessianFromCartesian(
+          internals, coordinates, point.gradient, startHessian, hessian, transformMessage);
+      if (transformed != Status::kOk) {
+        result.status = transformed;
+        result.message = transformMessage;
+        result.coordinates = coordinates;
+        return result;
+      }
     }
   } else if (startHessian.empty()) {
     hessian.assign(dimension * dimension, 0.0);
@@ -886,15 +952,30 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     // none has no mode to follow.
     HessianEigen startEigen;
     if (internal) {
-      const InternalMetric startMetric = internals.Metric(coordinates);
+      InternalMetric startMetric;
+      std::string metricMessage;
+      const Status metricStatus = internals.Metric(coordinates, startMetric, metricMessage);
+      if (metricStatus != Status::kOk) {
+        result.status = metricStatus;
+        result.message = metricMessage;
+        result.coordinates = coordinates;
+        return result;
+      }
       startEigen = Decompose(buildDelocalisedHessian(startMetric), startMetric.activeCount);
     } else {
       startEigen = Decompose(projectCartesian(hessian), dimension);
     }
-    if (startEigen.negative == 0) {
+    if (startEigen.ok && startEigen.negative == 0) {
       result.status = Status::kInvalidArgument;
       result.reason = FailureReason::kInvalidStart;
       result.message = "the start Hessian has no negative eigenvalue to follow";
+      result.coordinates = coordinates;
+      return result;
+    }
+    if (!startEigen.ok) {
+      result.status = Status::kNotConverged;
+      result.reason = FailureReason::kEigenFailure;
+      result.message = "the start Hessian's eigen-decomposition did not converge";
       result.coordinates = coordinates;
       return result;
     }
@@ -924,11 +1005,27 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     bool haveSaddleMetric = false;
     if (saddle) {
       if (internal) {
-        saddleMetric = internals.Metric(coordinates);
+        std::string metricMessage;
+        const Status metricStatus = internals.Metric(coordinates, saddleMetric, metricMessage);
+        if (metricStatus != Status::kOk) {
+          result.status = metricStatus;
+          result.message = metricMessage;
+          result.coordinates = coordinates;
+          result.energy = energy;
+          return result;
+        }
         haveSaddleMetric = true;
         saddleEigen = Decompose(buildDelocalisedHessian(saddleMetric), saddleMetric.activeCount);
       } else {
         saddleEigen = Decompose(cartesianStepHessian(), dimension);
+      }
+      if (!saddleEigen->ok) {
+        result.status = Status::kNotConverged;
+        result.reason = FailureReason::kEigenFailure;
+        result.message = "the model Hessian's eigen-decomposition did not converge";
+        result.coordinates = coordinates;
+        result.energy = energy;
+        return result;
       }
       followedIndex =
           chooseFollowedMode(*saddleEigen, haveSaddleMetric ? &saddleMetric : nullptr);
@@ -963,17 +1060,20 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         std::vector<double> finalHessian;
         if (finalStatus == Status::kOk && finalPoint.converged &&
             HasRequest(finalPoint.fulfilled, Request::kHessian) &&
-            finalPoint.hessian.size() == dimension * dimension) {
+            finalPoint.hessian.size() == dimension * dimension &&
+            AllFinite(finalPoint.hessian)) {
           finalHessian = std::move(finalPoint.hessian);
         } else {
-          // A non-converged evaluation carries numbers that must not be used;
-          // a central difference of the gradients is then the only resort.
+          // A non-converged or non-finite evaluation carries numbers that must
+          // not be used; a central difference of the gradients is then the
+          // only resort.
           FiniteDifferenceSurface local(surface);
           finalStatus = local.Evaluate(coordinates, Request::kHessian, finalPoint, finalMessage);
           result.surfaceCalls += local.InnerGradientCalls();
           if (finalStatus == Status::kOk && finalPoint.converged &&
               HasRequest(finalPoint.fulfilled, Request::kHessian) &&
-              finalPoint.hessian.size() == dimension * dimension) {
+              finalPoint.hessian.size() == dimension * dimension &&
+              AllFinite(finalPoint.hessian)) {
             finalHessian = std::move(finalPoint.hessian);
           }
         }
@@ -988,9 +1088,26 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         }
         std::size_t negatives = 0;
         if (internal) {
-          const InternalMetric finalMetric = internals.Metric(coordinates);
-          const std::vector<double> internalFinal =
-              InternalHessianFromCartesian(internals, coordinates, gradient, finalHessian);
+          InternalMetric finalMetric;
+          std::string gateMessage;
+          const Status metricStatus = internals.Metric(coordinates, finalMetric, gateMessage);
+          if (metricStatus != Status::kOk) {
+            result.status = metricStatus;
+            result.message = gateMessage;
+            result.coordinates = coordinates;
+            result.energy = energy;
+            return result;
+          }
+          std::vector<double> internalFinal;
+          const Status transformed = InternalHessianFromCartesian(
+              internals, coordinates, gradient, finalHessian, internalFinal, gateMessage);
+          if (transformed != Status::kOk) {
+            result.status = transformed;
+            result.message = gateMessage;
+            result.coordinates = coordinates;
+            result.energy = energy;
+            return result;
+          }
           const std::size_t n = internals.PrimitiveCount();
           const std::size_t active = finalMetric.activeCount;
           std::vector<double> hd(active * active, 0.0);
@@ -1008,9 +1125,27 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
               hd[k * active + l] = sum;
             }
           }
-          negatives = Decompose(hd, active).negative;
+          const HessianEigen finalEigen = Decompose(hd, active);
+          if (!finalEigen.ok) {
+            result.status = Status::kNotConverged;
+            result.reason = FailureReason::kEigenFailure;
+            result.message = "the final Hessian's eigen-decomposition did not converge";
+            result.coordinates = coordinates;
+            result.energy = energy;
+            return result;
+          }
+          negatives = finalEigen.negative;
         } else {
-          negatives = Decompose(projectCartesian(finalHessian), dimension).negative;
+          const HessianEigen finalEigen = Decompose(projectCartesian(finalHessian), dimension);
+          if (!finalEigen.ok) {
+            result.status = Status::kNotConverged;
+            result.reason = FailureReason::kEigenFailure;
+            result.message = "the final Hessian's eigen-decomposition did not converge";
+            result.coordinates = coordinates;
+            result.energy = energy;
+            return result;
+          }
+          negatives = finalEigen.negative;
         }
         if (negatives != 1) {
           result.status = Status::kNotConverged;
@@ -1044,7 +1179,16 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     std::size_t negative = 0;
     BackTransformReport backTransform;
     if (internal) {
-      const InternalMetric metric = internals.Metric(coordinates);
+      InternalMetric metric;
+      std::string metricMessage;
+      const Status metricStatus = internals.Metric(coordinates, metric, metricMessage);
+      if (metricStatus != Status::kOk) {
+        result.status = metricStatus;
+        result.message = metricMessage;
+        result.coordinates = coordinates;
+        result.energy = energy;
+        return result;
+      }
       const std::size_t n = internals.PrimitiveCount();
       const std::size_t active = metric.activeCount;
       const std::vector<double> internalGradient =
@@ -1064,6 +1208,14 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         const std::vector<double> hd = buildDelocalisedHessian(metric);
         rfo = RestrictedStep(hd, gd, active, trustRadius);
       }
+      if (!rfo.ok) {
+        result.status = Status::kNotConverged;
+        result.reason = FailureReason::kEigenFailure;
+        result.message = "the step's eigen-decomposition did not converge";
+        result.coordinates = coordinates;
+        result.energy = energy;
+        return result;
+      }
       negative = rfo.negative;
       predicted = rfo.predicted;
       stepNorm = NormOf(rfo.step);
@@ -1075,7 +1227,16 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         }
         dq[r] = sum;
       }
-      const std::vector<double> trial = internals.BackTransform(coordinates, dq, backTransform);
+      std::vector<double> trial;
+      const Status backStatus =
+          internals.BackTransform(coordinates, dq, backTransform, trial, text);
+      if (backStatus != Status::kOk) {
+        result.status = backStatus;
+        result.message = text;
+        result.coordinates = coordinates;
+        result.energy = energy;
+        return result;
+      }
       for (std::size_t i = 0; i < dimension; ++i) {
         cartesianStep[i] = trial[i] - coordinates[i];
       }
@@ -1089,6 +1250,14 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       } else {
         const std::vector<double> hd = cartesianStepHessian();
         rfo = RestrictedStep(hd, projectedGradient, dimension, trustRadius);
+      }
+      if (!rfo.ok) {
+        result.status = Status::kNotConverged;
+        result.reason = FailureReason::kEigenFailure;
+        result.message = "the step's eigen-decomposition did not converge";
+        result.coordinates = coordinates;
+        result.energy = energy;
+        return result;
       }
       negative = rfo.negative;
       predicted = rfo.predicted;
@@ -1189,10 +1358,23 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       }
       const std::vector<double> s =
           internals.Difference(internals.Values(coordinates), internals.Values(oldCoordinates));
-      const std::vector<double> oldGradient = internals.ToInternalGradient(
-          internals.Metric(oldCoordinates), gradient);
-      const std::vector<double> newGradient = internals.ToInternalGradient(
-          internals.Metric(coordinates), trialPoint.gradient);
+      InternalMetric oldMetric;
+      InternalMetric newMetric;
+      std::string metricMessage;
+      Status metricStatus = internals.Metric(oldCoordinates, oldMetric, metricMessage);
+      if (metricStatus == Status::kOk) {
+        metricStatus = internals.Metric(coordinates, newMetric, metricMessage);
+      }
+      if (metricStatus != Status::kOk) {
+        result.status = metricStatus;
+        result.message = metricMessage;
+        result.coordinates = coordinates;
+        result.energy = energy;
+        return result;
+      }
+      const std::vector<double> oldGradient = internals.ToInternalGradient(oldMetric, gradient);
+      const std::vector<double> newGradient =
+          internals.ToInternalGradient(newMetric, trialPoint.gradient);
       std::vector<double> y(n, 0.0);
       for (std::size_t r = 0; r < n; ++r) {
         y[r] = newGradient[r] - oldGradient[r];

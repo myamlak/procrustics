@@ -24,9 +24,13 @@ namespace procrustics::internal {
 /// element (i, k) is eigenvectors[i * n + k], row-major, and column k belongs
 /// to eigenvalues[k].
 /// \returns True when the QL iteration converged within its per-eigenvalue
-/// budget (30 shifts, the published guard). False leaves the outputs
-/// unspecified and marks a non-finite or non-symmetric input.
-bool SymmetricEigen(std::vector<double>& matrix, std::size_t n, std::vector<double>& eigenvalues,
-                    std::vector<double>& eigenvectors);
+/// budget (30 shifts, the published guard). False means that budget was
+/// exhausted, which takes a non-finite matrix (an overflow or NaN); the
+/// outputs are then unspecified and must not be used. A finite symmetric
+/// input is the precondition, not something the function checks: a finite
+/// non-symmetric matrix is not detected and returns its own, wrong, answer.
+[[nodiscard]] bool SymmetricEigen(std::vector<double>& matrix, std::size_t n,
+                                  std::vector<double>& eigenvalues,
+                                  std::vector<double>& eigenvectors);
 
 }  // namespace procrustics::internal
