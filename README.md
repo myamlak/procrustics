@@ -30,7 +30,9 @@ ctest --test-dir build --output-on-failure
 
 Please run the suite in Debug as well before opening a pull request, and
 build the API reference with `cmake --build build --target procrustics-docs`
-(the Doxygen gate fails on any warning).
+(the Doxygen gate fails on any warning). The long gates (the SPC/Fw
+water-cluster rows) are built with `-DPROCRUSTICS_LONG_TESTS=ON` and run in
+the nightly workflow.
 
 ## Install and consume
 

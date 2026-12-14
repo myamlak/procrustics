@@ -1506,9 +1506,12 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       }
     }
   } else if (startHessian.empty()) {
+    // The Cartesian start Hessian: the identity under kUnit, and the Lindh
+    // model's constant for a Cartesian primitive (0.05) under kLindh.
     hessian.assign(dimension * dimension, 0.0);
+    const double constant = unitModel ? 1.0 : 0.05;
     for (std::size_t i = 0; i < dimension; ++i) {
-      hessian[i * dimension + i] = 0.5;
+      hessian[i * dimension + i] = constant;
     }
   } else {
     hessian = startHessian;

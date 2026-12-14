@@ -100,7 +100,8 @@ enum class Invariance : std::uint8_t {
 /// Which model Hessian a minimisation starts from.
 /// \ingroup procrustics-optimizer
 enum class ModelHessianKind : std::uint8_t {
-  kLindh = 0, ///< The Lindh 1995 model rows over the primitive set.
+  kLindh = 0, ///< The Lindh 1995 model rows over the primitive set; in
+              ///< Cartesian steps the Cartesian-primitive constant, 0.05.
   kUnit = 1, ///< The kind-free model: bond 0.5, angle and linear bend 0.2,
              ///< dihedral 0.1, Cartesian and rigid-body coordinates 1.0.
 };
@@ -277,7 +278,9 @@ struct OptimizerOptions {
   /// Which model Hessian a minimisation starts from when the caller supplies none.
   ModelHessianKind modelHessian = ModelHessianKind::kLindh;
   /// An initial Cartesian Hessian, 3N x 3N row-major in Eh/Bohr^2; empty
-  /// means the model Hessian (or the identity in Cartesian steps).
+  /// means the model Hessian: kLindh gives the Lindh rows in internal
+  /// coordinates and 0.05 I in Cartesian steps, kUnit the kind-free model
+  /// (the identity in Cartesian steps).
   std::vector<double> initialHessian;
   /// Explicit bond list for the internal coordinate sets, as (atom, atom)
   /// pairs; empty means the covalent-radius rule. With a bond list and an

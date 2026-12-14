@@ -1,0 +1,28 @@
+name: Nightly
+
+# The long gates: the SPC/Fw water-cluster rows, compiled into the suite only
+# with PROCRUSTICS_LONG_TESTS=ON and never part of the pull-request run. A
+# schedule trigger fires from the default branch only; workflow_dispatch runs
+# it on any ref that carries this file.
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  long:
+    name: long gates (gcc Release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Configure (long gates on)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPROCRUSTICS_LONG_TESTS=ON
+      - name: Build
+        run: cmake --build build -j 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure

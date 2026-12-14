@@ -52,6 +52,10 @@ ctest --test-dir build --output-on-failure
 
 Please run the suite in Debug as well before opening a pull request.
 
+The long gates (the SPC/Fw water-cluster rows) are not part of the default
+suite: configure with `-DPROCRUSTICS_LONG_TESTS=ON` to build them, and the
+nightly workflow runs them.
+
 ## Style rules
 
 - **Units and layout are part of the interface.** Cartesian coordinates in

@@ -891,6 +891,7 @@ TEST(Optimizer, MinimisesRosenbrockInCartesian) {
   OptimizerOptions options;
   options.coordinates = Coordinates::kCartesian;
   options.invariance = Invariance::kNone;
+  options.modelHessian = ModelHessianKind::kUnit;
   options.profile = Profile::kCustom;
   options.custom = OracleProfile(0.39936);
   options.maxIterations = 500;
@@ -923,6 +924,7 @@ TEST(Optimizer, FindsTheMullerBrownMinima) {
     OptimizerOptions options;
     options.coordinates = Coordinates::kCartesian;
     options.invariance = Invariance::kNone;
+    options.modelHessian = ModelHessianKind::kUnit;
     options.profile = Profile::kCustom;
     options.custom = OracleProfile(reference.lambdaMin);
     options.trustRadius = 0.1;
@@ -1395,6 +1397,85 @@ TEST(Optimizer, RefusesASaddleStartWithoutNegativeCurvature) {
   EXPECT_EQ(result.reason, Reason::kInvalidStart);
   EXPECT_FALSE(result.message.empty());
 }
+
+#if defined(PROCRUSTICS_LONG_TESTS)
+TEST(Optimizer, RecordsTheSpcFwClusterRfoSteps) {
+  // M6 (record, long): flexible SPC/Fw water clusters at the tight profile,
+  // n = 2, 6, 10, 20, in the three RFO coordinate systems. The bar: TRIC
+  // converges at tight for every cluster; the other rows are recorded.
+  const std::size_t molecules[] = {2, 6, 10, 20};
+  for (const std::size_t count : molecules) {
+    testing::SpcFwCluster surface(count);
+    const std::vector<double> start = testing::SpcFwStart(count, static_cast<unsigned>(count));
+    std::vector<int> atomicNumbers;
+    for (std::size_t m = 0; m < count; ++m) {
+      atomicNumbers.push_back(8);
+      atomicNumbers.push_back(1);
+      atomicNumbers.push_back(1);
+    }
+    struct SystemRow {
+      Coordinates coordinates;
+      const char* name;
+    };
+    const SystemRow systems[] = {{Coordinates::kCartesian, "cartesian"},
+                                 {Coordinates::kRedundantInternal, "redundant"},
+                                 {Coordinates::kTric, "tric"}};
+    for (const SystemRow& system : systems) {
+      OptimizerOptions options;
+      options.coordinates = system.coordinates;
+      options.maxIterations = 400;
+      const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+      const std::string prefix = "spcfw_" + std::to_string(count) + "_" + system.name;
+      RecordProperty(prefix + "_status", std::to_string(static_cast<int>(result.status)));
+      RecordProperty(prefix + "_steps", std::to_string(result.trajectory.size() - 1));
+      RecordProperty(prefix + "_calls", std::to_string(result.surfaceCalls));
+      RecordProperty(prefix + "_rejected", std::to_string(result.notes.rejectedSteps));
+      RecordProperty(prefix + "_bt_fallbacks",
+                     std::to_string(result.notes.backTransformFallbacks));
+      RecordProperty(prefix + "_energy", std::to_string(result.energy));
+      if (system.coordinates == Coordinates::kTric) {
+        EXPECT_EQ(result.status, Status::kOk)
+            << "(H2O)" << count << " tric: " << result.message;
+      }
+    }
+  }
+}
+
+TEST(Optimizer, RecordsTheSpcFwClusterLbfgsSteps) {
+  // L6 (record, long): flexible SPC/Fw water clusters at tight with the
+  // identity L-BFGS and with the opt-in Lindh preconditioner.
+  const std::size_t molecules[] = {2, 6, 10, 20};
+  for (const std::size_t count : molecules) {
+    testing::SpcFwCluster surface(count);
+    const std::vector<double> start = testing::SpcFwStart(count, static_cast<unsigned>(count));
+    std::vector<int> atomicNumbers;
+    for (std::size_t m = 0; m < count; ++m) {
+      atomicNumbers.push_back(8);
+      atomicNumbers.push_back(1);
+      atomicNumbers.push_back(1);
+    }
+    for (const LbfgsPreconditioner preconditioner :
+         {LbfgsPreconditioner::kNone, LbfgsPreconditioner::kLindh}) {
+      OptimizerOptions options;
+      options.coordinates = Coordinates::kCartesianLbfgs;
+      options.lbfgsPreconditioner = preconditioner;
+      options.maxIterations = 3000;
+      const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+      const std::string prefix = "spcfw_" + std::to_string(count) + "_lbfgs_" +
+                                 (preconditioner == LbfgsPreconditioner::kNone ? "identity"
+                                                                               : "lindh");
+      RecordProperty(prefix + "_status", std::to_string(static_cast<int>(result.status)));
+      RecordProperty(prefix + "_steps", std::to_string(AcceptedSteps(result)));
+      RecordProperty(prefix + "_calls", std::to_string(result.surfaceCalls));
+      RecordProperty(prefix + "_energy", std::to_string(result.energy));
+      if (preconditioner == LbfgsPreconditioner::kNone) {
+        EXPECT_EQ(result.status, Status::kOk)
+            << "(H2O)" << count << " L-BFGS identity: " << result.message;
+      }
+    }
+  }
+}
+#endif
 
 }  // namespace
 }  // namespace procrustics

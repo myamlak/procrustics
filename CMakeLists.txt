@@ -16,6 +16,10 @@ option(PROCRUSTICS_BUILD_TESTS "Build the procrustics test suite (gtest, FetchCo
 # ON by default: a gate that is off until someone opts in is not a gate.
 option(PROCRUSTICS_WERROR "Treat warnings in procrustics's own code as errors" ON)
 
+# The long gates (the SPC/Fw water-cluster rows) are compiled only on request
+# and run in the nightly workflow, never in the default test run.
+option(PROCRUSTICS_LONG_TESTS "Build the long-running gates into the test suite" OFF)
+
 add_library(procrustics
     src/coordinates.cpp
     src/finite_difference.cpp
@@ -118,6 +122,9 @@ if (PROCRUSTICS_BUILD_TESTS)
         tests/symmetric_eigen_test.cpp)
     target_include_directories(procrustics-tests PRIVATE tests ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(procrustics-tests PRIVATE procrustics gtest gtest_main)
+    if (PROCRUSTICS_LONG_TESTS)
+        target_compile_definitions(procrustics-tests PRIVATE PROCRUSTICS_LONG_TESTS=1)
+    endif()
 
     include(GoogleTest)
     gtest_discover_tests(procrustics-tests)
