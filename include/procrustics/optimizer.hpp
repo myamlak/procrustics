@@ -240,6 +240,11 @@ struct OptimizerOptions {
   /// An initial Cartesian Hessian, 3N x 3N row-major in Eh/Bohr^2; empty
   /// means the model Hessian (or the identity in Cartesian steps).
   std::vector<double> initialHessian;
+  /// Explicit bond list for the internal coordinate sets, as (atom, atom)
+  /// pairs; empty means the covalent-radius rule. With a bond list and an
+  /// empty atomic-number list (a surface with no elements), the unit model
+  /// Hessian is used.
+  std::vector<std::array<std::uint32_t, 2>> bonds;
   /// The iteration budget.
   std::size_t maxIterations = 200;
   /// The initial trust radius, in the step coordinate's norm.

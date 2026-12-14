@@ -825,7 +825,11 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
                                    const CoordinateOptions& options,
                                    InternalCoordinates& coordinatesOut, std::string& message) {
   message.clear();
-  const std::size_t atomCount = atomicNumbers.size();
+  std::size_t atomCount = atomicNumbers.size();
+  if (atomCount == 0 && !options.bonds.empty() && coordinates.size() % 3 == 0) {
+    // A surface with no elements: the bond list carries the connectivity.
+    atomCount = coordinates.size() / 3;
+  }
   if (atomCount == 0) {
     message = "an internal-coordinate set needs at least one atom";
     return Status::kInvalidArgument;
@@ -834,13 +838,18 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
     message = "the coordinate count does not match the atom count";
     return Status::kInvalidArgument;
   }
-  std::vector<double> radii(atomCount);
-  for (std::size_t i = 0; i < atomCount; ++i) {
-    if (atomicNumbers[i] < 1 || atomicNumbers[i] > static_cast<int>(kCovalentRadiusBohr.size())) {
-      message = "no covalent radius for atomic number " + std::to_string(atomicNumbers[i]);
-      return Status::kUnsupported;
+  std::vector<double> radii(atomCount, 0.0);
+  if (options.bonds.empty()) {
+    // The radius table is needed only for the bonding rule; a caller's bond
+    // list replaces it and works without elements.
+    for (std::size_t i = 0; i < atomCount; ++i) {
+      if (atomicNumbers[i] < 1 ||
+          atomicNumbers[i] > static_cast<int>(kCovalentRadiusBohr.size())) {
+        message = "no covalent radius for atomic number " + std::to_string(atomicNumbers[i]);
+        return Status::kUnsupported;
+      }
+      radii[i] = kCovalentRadiusBohr[static_cast<std::size_t>(atomicNumbers[i] - 1)];
     }
-    radii[i] = kCovalentRadiusBohr[static_cast<std::size_t>(atomicNumbers[i] - 1)];
   }
   for (std::size_t i = 0; i < atomCount; ++i) {
     for (std::size_t j = i + 1; j < atomCount; ++j) {

@@ -429,7 +429,10 @@ RfoStep RestrictedStep(const std::vector<double>& hessian, const std::vector<dou
 bool BfgsUpdate(std::vector<double>& hessian, const std::vector<double>& s,
                 const std::vector<double>& y, std::size_t n) {
   const double sy = Dot(s, y);
-  if (sy <= 1e-12) {
+  // The skip test is relative: s.y <= 1e-8 |s| |y|. An absolute 1e-12 skips
+  // almost every update once the steps are small (192 of 200 on LJ13 in the
+  // design's measurement), freezing the Hessian far from the minimum.
+  if (sy <= 1e-8 * NormOf(s) * NormOf(y) || sy <= 0.0) {
     return false;
   }
   std::vector<double> hs(n, 0.0);
@@ -799,13 +802,18 @@ Status InternalHessianFromCartesian(const InternalCoordinates& internals,
 OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                             std::span<const int> atomicNumbers, const OptimizerOptions& options) {
   OptimizationResult result;
-  const std::size_t atomCount = atomicNumbers.size();
+  std::size_t atomCount = atomicNumbers.size();
+  if (atomCount == 0 && !options.bonds.empty() && start.size() % 3 == 0) {
+    // A surface with no elements: the bond list carries the connectivity.
+    atomCount = start.size() / 3;
+  }
   if (atomCount == 0 || start.size() != 3 * atomCount) {
     result.reason = Reason::kInvalidInput;
     result.status = StatusOf(result.reason);
     result.message = "the start geometry does not match the atom count";
     return result;
   }
+  const bool unitModel = options.modelHessian == ModelHessianKind::kUnit || atomicNumbers.empty();
   const bool saddle = options.target == Target::kTransitionState;
   const bool tric = options.coordinates == Coordinates::kTric;
   const Criteria criteria =
@@ -903,6 +911,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     std::string creationMessage;
     CoordinateOptions coordinateOptions;
     coordinateOptions.tric = tric;
+    coordinateOptions.bonds = options.bonds;
     const Status created =
         InternalCoordinates::Create(atomicNumbers, coordinates, coordinateOptions, internals,
                                     creationMessage);
@@ -963,9 +972,8 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                                                  : HessianSource::kModel);
   if (internal) {
     if (startHessian.empty()) {
-      hessian = options.modelHessian == ModelHessianKind::kUnit
-                    ? UnitModelHessian(internals)
-                    : ModelHessian(internals, atomicNumbers, coordinates);
+      hessian = unitModel ? UnitModelHessian(internals)
+                          : ModelHessian(internals, atomicNumbers, coordinates);
     } else {
       std::string transformMessage;
       const Status transformed = InternalHessianFromCartesian(
@@ -1514,6 +1522,46 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     }
     const double ratio = std::abs(predicted) > 1e-14 ? actual / predicted : 1.0;
     if (!saddle && !gradientOnly && actual > 1e-9 && ratio < 0.0) {
+      // Rule (i): the rejected point's gradient still informs the Hessian,
+      // with the step it was computed for; otherwise a rejected step at the
+      // trust floor is retaken unchanged forever. The curvature pair must
+      // pass the same positivity test as an accepted one.
+      if (internal) {
+        // coordinates holds the trial point here; the old point is one step
+        // back. The rotation references were refreshed at the old point and
+        // serve both metrics within this step.
+        const std::size_t n = internals.PrimitiveCount();
+        std::vector<double> oldCoordinates(dimension, 0.0);
+        for (std::size_t i = 0; i < dimension; ++i) {
+          oldCoordinates[i] = coordinates[i] - cartesianStep[i];
+        }
+        InternalMetric oldMetric;
+        InternalMetric trialMetric;
+        std::string metricMessage;
+        Status metricStatus = internals.Metric(oldCoordinates, oldMetric, metricMessage);
+        if (metricStatus == Status::kOk) {
+          metricStatus = internals.Metric(coordinates, trialMetric, metricMessage);
+        }
+        if (metricStatus == Status::kOk) {
+          const std::vector<double> s =
+              internals.Difference(internals.Values(coordinates), internals.Values(oldCoordinates));
+          const std::vector<double> oldGradient =
+              internals.ToInternalGradient(oldMetric, gradient);
+          const std::vector<double> newGradient =
+              internals.ToInternalGradient(trialMetric, trialPoint.gradient);
+          std::vector<double> y(n, 0.0);
+          for (std::size_t r = 0; r < n; ++r) {
+            y[r] = newGradient[r] - oldGradient[r];
+          }
+          BfgsUpdate(hessian, s, y, n);
+        }
+      } else {
+        std::vector<double> y(dimension, 0.0);
+        for (std::size_t i = 0; i < dimension; ++i) {
+          y[i] = trialPoint.gradient[i] - gradient[i];
+        }
+        BfgsUpdate(hessian, cartesianStep, y, dimension);
+      }
       for (std::size_t i = 0; i < dimension; ++i) {
         coordinates[i] -= cartesianStep[i];
       }
@@ -1631,11 +1679,11 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       std::string rebuildMessage;
       CoordinateOptions coordinateOptions;
       coordinateOptions.tric = tric;
+      coordinateOptions.bonds = options.bonds;
       if (InternalCoordinates::Create(atomicNumbers, coordinates, coordinateOptions, internals,
                                       rebuildMessage) == Status::kOk) {
-        hessian = options.modelHessian == ModelHessianKind::kUnit
-                      ? UnitModelHessian(internals)
-                      : ModelHessian(internals, atomicNumbers, coordinates);
+        hessian = unitModel ? UnitModelHessian(internals)
+                            : ModelHessian(internals, atomicNumbers, coordinates);
         source = HessianSource::kModel;
         ++result.notes.coordinateRebuilds;
       }
