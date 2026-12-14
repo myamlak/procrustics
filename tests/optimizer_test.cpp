@@ -1194,6 +1194,68 @@ TEST(Optimizer, CartesianFromAUnitHessianCollapsesAtTheTrustFloorOnLennardJones)
   }
 }
 
+TEST(Optimizer, MinimisesWaterWithTheLindhPreconditioner) {
+  // The opt-in Lindh preconditioner: the redundant-set Lindh model Hessian
+  // plus the rigid-body projector and 1e-4 I, factored at the start, drives
+  // the water force field to its minimum. Without elements it is refused.
+  testing::ValenceForceField water = testing::WaterForceField();
+  const std::vector<double> start = testing::WaterStart();
+  const std::vector<int> waterAtoms = {8, 1, 1};
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kCartesianLbfgs;
+  options.lbfgsPreconditioner = LbfgsPreconditioner::kLindh;
+  const OptimizationResult result = Optimize(water, start, waterAtoms, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_LE(std::abs(result.energy), 1e-8);
+  RecordProperty("lbfgs_lindh_water_steps", std::to_string(AcceptedSteps(result)));
+  RecordProperty("lbfgs_lindh_water_calls", std::to_string(result.surfaceCalls));
+  OptimizerOptions noElements = options;
+  noElements.bonds = {{0, 1}, {0, 2}};
+  const OptimizationResult refused = Optimize(water, start, std::span<const int>(), noElements);
+  EXPECT_EQ(refused.reason, Reason::kInvalidInput);
+}
+
+TEST(Optimizer, LbfgsRefusesTransitionStatesAndAnswersFailedStarts) {
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  const std::vector<double> start = morse.ReferenceGeometry();
+  {
+    ModelAdapter surface(morse, 9);
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kCartesianLbfgs;
+    options.target = Target::kTransitionState;
+    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+    EXPECT_EQ(result.reason, Reason::kInvalidInput);
+  }
+  {
+    ModelAdapter inner(morse, 9);
+    NeverConvergedSurface surface(inner, false);
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kCartesianLbfgs;
+    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+    EXPECT_EQ(result.status, Status::kSurfaceFailed);
+    EXPECT_EQ(result.reason, Reason::kStartNotConverged);
+  }
+  {
+    ModelAdapter inner(morse, 9);
+    NeverConvergedSurface surface(inner, true);
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kCartesianLbfgs;
+    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+    EXPECT_EQ(result.status, Status::kSurfaceFailed);
+    EXPECT_EQ(result.reason, Reason::kSurfaceNotConverged);
+    EXPECT_GE(surface.calls, 4U);  // the start plus three trials
+  }
+  {
+    NonFiniteSurface surface;
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kCartesianLbfgs;
+    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+    EXPECT_EQ(result.status, Status::kSurfaceFailed);
+    EXPECT_EQ(result.reason, Reason::kSurfaceError);
+  }
+}
+
 TEST(Optimizer, DiagnosesAWrongGradient) {
   const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
   ModelAdapter inner(morse, 9);

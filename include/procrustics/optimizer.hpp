@@ -132,6 +132,7 @@ enum class ConstraintKind : std::uint8_t {
 /// One constraint: a frozen atom or a geometric target.
 /// \ingroup procrustics-optimizer
 struct Constraint {
+  /// What kind of constraint this is.
   ConstraintKind kind = ConstraintKind::kDistance;
   /// The atoms it involves: one for kFrozenAtom, two, three or four by kind.
   std::array<std::uint32_t, 4> atoms{};
@@ -275,12 +276,14 @@ struct OptimizerOptions {
   Criteria custom{};
   /// Whether the surface is invariant under rigid-body motions.
   Invariance invariance = Invariance::kRigidBody;
-  /// Which model Hessian a minimisation starts from when the caller supplies none.
+  /// Which model Hessian an RFO minimisation starts from when the caller
+  /// supplies none; the L-BFGS path starts from the scaled identity or its
+  /// preconditioner instead.
   ModelHessianKind modelHessian = ModelHessianKind::kLindh;
-  /// An initial Cartesian Hessian, 3N x 3N row-major in Eh/Bohr^2; empty
-  /// means the model Hessian: kLindh gives the Lindh rows in internal
-  /// coordinates and 0.05 I in Cartesian steps, kUnit the kind-free model
-  /// (the identity in Cartesian steps).
+  /// An initial Cartesian Hessian, 3N x 3N row-major in Eh/Bohr^2, read by
+  /// the RFO paths only; empty means the model Hessian: kLindh gives the
+  /// Lindh rows in internal coordinates and 0.05 I in Cartesian steps, kUnit
+  /// the kind-free model (the identity in Cartesian steps).
   std::vector<double> initialHessian;
   /// Explicit bond list for the internal coordinate sets, as (atom, atom)
   /// pairs; empty means the covalent-radius rule. With a bond list and an
@@ -296,7 +299,7 @@ struct OptimizerOptions {
   LbfgsPreconditioner lbfgsPreconditioner = LbfgsPreconditioner::kNone;
   /// The iteration budget.
   std::size_t maxIterations = 200;
-  /// The initial trust radius, in the step coordinate's norm.
+  /// The initial trust radius, in the step coordinate's norm; RFO paths only.
   double trustRadius = 0.3;
   /// The largest trust radius the rules may grow to.
   double maxTrustRadius = 1.0;
