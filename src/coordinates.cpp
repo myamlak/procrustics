@@ -170,18 +170,6 @@ Dual2 operator-(const Dual2& left, const Dual2& right) {
   return out;
 }
 
-Dual2 operator-(const Dual2& value) {
-  Dual2 out;
-  out.value = -value.value;
-  for (std::size_t i = 0; i < 12; ++i) {
-    out.gradient[i] = -value.gradient[i];
-  }
-  for (std::size_t i = 0; i < 144; ++i) {
-    out.hessian[i] = -value.hessian[i];
-  }
-  return out;
-}
-
 Dual2 operator*(const Dual2& left, const Dual2& right) {
   Dual2 out;
   out.value = left.value * right.value;
@@ -424,9 +412,20 @@ double RotationValueAndDerivative(const Primitive& primitive,
   const std::array<double, 16> coutsias = CoutsiasMatrix(correlation);
   std::vector<double> matrix(coutsias.begin(), coutsias.end());
   if (!internal::SymmetricEigen(matrix, 4, values, vectors)) {
+    // The eigensolver did not converge: in practice a non-finite geometry,
+    // refused by Metric and BackTransform beforehand. The defined response is
+    // a zero value and a zero derivative row.
+    if (derivative != nullptr) {
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t a = 0; a < 3; ++a) {
+          derivative[3 * atoms[i] + a] = 0.0;
+        }
+      }
+    }
     return 0.0;
   }
-  // Descending eigenvalues; q is the largest eigenvector with q0 >= 0.
+  // The eigenvalues ascend, so column 3 is the largest; q is that eigenvector
+  // with q[0] >= 0.
   std::array<double, 4> q{vectors[0 * 4 + 3], vectors[1 * 4 + 3], vectors[2 * 4 + 3],
                           vectors[3 * 4 + 3]};
   if (q[0] < 0.0) {
@@ -517,6 +516,8 @@ void RotationSecondDerivative(const Primitive& primitive, std::span<const std::s
   const std::array<double, 16> coutsias = CoutsiasMatrix(correlation);
   std::vector<double> matrix(coutsias.begin(), coutsias.end());
   if (!internal::SymmetricEigen(matrix, 4, values, vectors)) {
+    // The eigensolver did not converge: in practice a non-finite geometry.
+    // out is already zero, the defined response.
     return;
   }
   std::array<double, 4> q{vectors[3], vectors[4 + 3], vectors[8 + 3], vectors[12 + 3]};
