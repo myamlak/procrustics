@@ -119,9 +119,538 @@ double Dihedral(const Vec3& i, const Vec3& j, const Vec3& k, const Vec3& l) {
 }
 
 /// The value of one primitive at one geometry.
-double PrimitiveValue(const Primitive& primitive, std::span<const double> coordinates) {
+// --- Second-order dual numbers over one primitive's 12 coordinates --------
+//
+// The valence primitives' analytic second derivatives are computed by exact
+// derivative arithmetic on their value expressions, not by hand-expanded
+// formulas: a dual carries the value, the 12 first derivatives and the 12 x 12
+// second derivatives, and the arithmetic rules propagate them exactly. The K
+// term of the initial-Hessian transform is the only consumer; the cost does
+// not matter there.
+
+struct Dual2 {
+  double value = 0.0;
+  std::array<double, 12> gradient{};
+  std::array<double, 144> hessian{};
+};
+
+Dual2 Constant(double value) {
+  Dual2 out;
+  out.value = value;
+  return out;
+}
+
+Dual2 Variable(std::size_t index) {
+  Dual2 out;
+  out.gradient[index] = 1.0;
+  return out;
+}
+
+Dual2 operator+(const Dual2& left, const Dual2& right) {
+  Dual2 out;
+  out.value = left.value + right.value;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = left.gradient[i] + right.gradient[i];
+  }
+  for (std::size_t i = 0; i < 144; ++i) {
+    out.hessian[i] = left.hessian[i] + right.hessian[i];
+  }
+  return out;
+}
+
+Dual2 operator-(const Dual2& left, const Dual2& right) {
+  Dual2 out;
+  out.value = left.value - right.value;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = left.gradient[i] - right.gradient[i];
+  }
+  for (std::size_t i = 0; i < 144; ++i) {
+    out.hessian[i] = left.hessian[i] - right.hessian[i];
+  }
+  return out;
+}
+
+Dual2 operator*(const Dual2& left, const Dual2& right) {
+  Dual2 out;
+  out.value = left.value * right.value;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = left.gradient[i] * right.value + left.value * right.gradient[i];
+  }
+  for (std::size_t i = 0; i < 12; ++i) {
+    for (std::size_t j = 0; j < 12; ++j) {
+      out.hessian[i * 12 + j] = left.hessian[i * 12 + j] * right.value +
+                                left.gradient[i] * right.gradient[j] +
+                                left.gradient[j] * right.gradient[i] +
+                                left.value * right.hessian[i * 12 + j];
+    }
+  }
+  return out;
+}
+
+Dual2 Reciprocal(const Dual2& value) {
+  Dual2 out;
+  const double inverse = 1.0 / value.value;
+  out.value = inverse;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = -value.gradient[i] * inverse * inverse;
+  }
+  for (std::size_t i = 0; i < 12; ++i) {
+    for (std::size_t j = 0; j < 12; ++j) {
+      out.hessian[i * 12 + j] = 2.0 * value.gradient[i] * value.gradient[j] * inverse * inverse *
+                                    inverse -
+                                value.hessian[i * 12 + j] * inverse * inverse;
+    }
+  }
+  return out;
+}
+
+Dual2 operator/(const Dual2& left, const Dual2& right) { return left * Reciprocal(right); }
+
+Dual2 Sqrt(const Dual2& value) {
+  Dual2 out;
+  const double root = std::sqrt(value.value);
+  out.value = root;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = value.gradient[i] / (2.0 * root);
+  }
+  for (std::size_t i = 0; i < 12; ++i) {
+    for (std::size_t j = 0; j < 12; ++j) {
+      out.hessian[i * 12 + j] = value.hessian[i * 12 + j] / (2.0 * root) -
+                                value.gradient[i] * value.gradient[j] / (4.0 * root * root * root);
+    }
+  }
+  return out;
+}
+
+Dual2 Acos(const Dual2& value) {
+  Dual2 out;
+  const double sine = std::sqrt(1.0 - value.value * value.value);
+  out.value = std::acos(value.value);
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = -value.gradient[i] / sine;
+  }
+  for (std::size_t i = 0; i < 12; ++i) {
+    for (std::size_t j = 0; j < 12; ++j) {
+      out.hessian[i * 12 + j] = -value.hessian[i * 12 + j] / sine -
+                                value.value * value.gradient[i] * value.gradient[j] /
+                                    (sine * sine * sine);
+    }
+  }
+  return out;
+}
+
+Dual2 Atan2(const Dual2& y, const Dual2& x) {
+  Dual2 out;
+  out.value = std::atan2(y.value, x.value);
+  const double denominator = x.value * x.value + y.value * y.value;
+  const double yGradient = x.value / denominator;
+  const double xGradient = -y.value / denominator;
+  for (std::size_t i = 0; i < 12; ++i) {
+    out.gradient[i] = yGradient * y.gradient[i] + xGradient * x.gradient[i];
+  }
+  const double yy = -2.0 * x.value * y.value / (denominator * denominator);
+  const double xx = 2.0 * x.value * y.value / (denominator * denominator);
+  const double xy = (y.value * y.value - x.value * x.value) / (denominator * denominator);
+  for (std::size_t i = 0; i < 12; ++i) {
+    for (std::size_t j = 0; j < 12; ++j) {
+      out.hessian[i * 12 + j] = yGradient * y.hessian[i * 12 + j] +
+                                xGradient * x.hessian[i * 12 + j] +
+                                yy * y.gradient[i] * y.gradient[j] +
+                                xx * x.gradient[i] * x.gradient[j] +
+                                xy * (y.gradient[i] * x.gradient[j] + x.gradient[i] * y.gradient[j]);
+    }
+  }
+  return out;
+}
+
+/// A 3-vector of duals.
+using DualVec = std::array<Dual2, 3>;
+
+DualVec Subtract(const DualVec& left, const DualVec& right) {
+  return {left[0] - right[0], left[1] - right[1], left[2] - right[2]};
+}
+
+Dual2 Dot(const DualVec& left, const DualVec& right) {
+  return left[0] * right[0] + left[1] * right[1] + left[2] * right[2];
+}
+
+DualVec Cross(const DualVec& left, const DualVec& right) {
+  return {left[1] * right[2] - left[2] * right[1], left[2] * right[0] - left[0] * right[2],
+          left[0] * right[1] - left[1] * right[0]};
+}
+
+DualVec Scale(const DualVec& vector, const Dual2& factor) {
+  return {vector[0] * factor, vector[1] * factor, vector[2] * factor};
+}
+
+Dual2 Norm(const DualVec& vector) { return Sqrt(Dot(vector, vector)); }
+
+DualVec Unit(const DualVec& vector) {
+  const Dual2 length = Norm(vector);
+  return {vector[0] / length, vector[1] / length, vector[2] / length};
+}
+
+/// The dual value of one valence primitive over its atoms' 3N coordinates; the
+/// atoms' positions in the 12-slot container are their index in primitive.atoms.
+Dual2 DualPrimitiveValue(const Primitive& primitive, std::span<const double> coordinates) {
+  // The 12 input variables: atom slot s, direction d -> index 3*s + d, with
+  // the geometry's value at the point.
+  const auto at = [&](std::size_t slot, std::size_t d) {
+    Dual2 out = Variable(3 * slot + d);
+    out.value += coordinates[3 * primitive.atoms[slot] + d];
+    return out;
+  };
+  const DualVec a{{at(0, 0), at(0, 1), at(0, 2)}};
+  switch (primitive.kind) {
+    case PrimitiveKind::kBond:
+    case PrimitiveKind::kInterFragmentBond: {
+      const DualVec b{{at(1, 0), at(1, 1), at(1, 2)}};
+      return Norm(Subtract(a, b));
+    }
+    case PrimitiveKind::kAngle: {
+      const DualVec b{{at(1, 0), at(1, 1), at(1, 2)}};
+      const DualVec c{{at(2, 0), at(2, 1), at(2, 2)}};
+      const DualVec u = Unit(Subtract(a, b));
+      const DualVec v = Unit(Subtract(c, b));
+      return Acos(Dot(u, v));
+    }
+    case PrimitiveKind::kLinearBendX:
+    case PrimitiveKind::kLinearBendY: {
+      const DualVec b{{at(1, 0), at(1, 1), at(1, 2)}};
+      const DualVec c{{at(2, 0), at(2, 1), at(2, 2)}};
+      const DualVec u = Unit(Subtract(a, b));
+      const DualVec v = Unit(Subtract(c, b));
+      const DualVec reference{Constant(primitive.reference[0]), Constant(primitive.reference[1]),
+                              Constant(primitive.reference[2])};
+      return Dot(reference, {u[0] + v[0], u[1] + v[1], u[2] + v[2]});
+    }
+    case PrimitiveKind::kDihedral: {
+      const DualVec b{{at(1, 0), at(1, 1), at(1, 2)}};
+      const DualVec c{{at(2, 0), at(2, 1), at(2, 2)}};
+      const DualVec d{{at(3, 0), at(3, 1), at(3, 2)}};
+      const DualVec b0 = Subtract(a, b);
+      const DualVec b1 = Subtract(c, b);
+      const DualVec b2 = Subtract(d, c);
+      const DualVec b1n = Unit(b1);
+      const DualVec v = Subtract(b0, Scale(b1n, Dot(b0, b1n)));
+      const DualVec w = Subtract(b2, Scale(b1n, Dot(b2, b1n)));
+      return Atan2(Dot(Cross(b1n, v), w), Dot(v, w));
+    }
+    default:
+      return Constant(0.0);
+  }
+}
+
+/// The 4x4 Coutsias matrix of a 3x3 correlation matrix R (row-major).
+std::array<double, 16> CoutsiasMatrix(const std::array<double, 9>& r) {
+  const double r11 = r[0];
+  const double r12 = r[1];
+  const double r13 = r[2];
+  const double r21 = r[3];
+  const double r22 = r[4];
+  const double r23 = r[5];
+  const double r31 = r[6];
+  const double r32 = r[7];
+  const double r33 = r[8];
+  return {r11 + r22 + r33, r23 - r32, r31 - r13, r12 - r21,
+          r23 - r32, r11 - r22 - r33, r12 + r21, r13 + r31,
+          r31 - r13, r12 + r21, r22 - r33 - r11, r23 + r32,
+          r12 - r21, r13 + r31, r23 + r32, r33 - r22 - r11};
+}
+
+/// The factor of the exponential map and its derivative with respect to q0:
+/// f = 2 acos(q0)/sqrt(1 - q0^2), with its series near q0 = 1.
+void ExponentialFactor(double q0, double& factor, double& derivative) {
+  const double near = q0 - 1.0;
+  if (std::abs(near) < 1e-8) {
+    factor = 2.0 - 2.0 * near / 3.0;
+    derivative = -2.0 / 3.0;
+    return;
+  }
+  const double sine = std::sqrt(1.0 - q0 * q0);
+  const double angle = std::acos(q0);
+  factor = 2.0 * angle / sine;
+  derivative = -2.0 / (sine * sine) + 2.0 * q0 * angle / (sine * sine * sine);
+}
+
+/// One rotation primitive evaluated at a geometry: the value (scaled by the
+/// primitive's weight) and its Cartesian derivative (n_atoms x 3 x 3 out).
+double RotationValueAndDerivative(const Primitive& primitive,
+                                  std::span<const std::size_t> atoms,
+                                  std::span<const double> reference,
+                                  std::span<const double> coordinates, double* derivative) {
+  const std::size_t n = atoms.size();
+  // Centred current fragment and the stored centred reference.
+  std::vector<double> x(3 * n, 0.0);
+  std::vector<double> y(3 * n, 0.0);
+  std::array<double, 3> cx{0.0, 0.0, 0.0};
+  std::array<double, 3> cy{0.0, 0.0, 0.0};
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t d = 0; d < 3; ++d) {
+      x[3 * i + d] = coordinates[3 * atoms[i] + d];
+      y[3 * i + d] = reference[3 * i + d];
+      cx[d] += x[3 * i + d] / static_cast<double>(n);
+      cy[d] += y[3 * i + d] / static_cast<double>(n);
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t d = 0; d < 3; ++d) {
+      x[3 * i + d] -= cx[d];
+      y[3 * i + d] -= cy[d];
+    }
+  }
+  std::array<double, 9> correlation{};
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t a = 0; a < 3; ++a) {
+      for (std::size_t b = 0; b < 3; ++b) {
+        correlation[a * 3 + b] += x[3 * i + a] * y[3 * i + b];
+      }
+    }
+  }
+  std::vector<double> values;
+  std::vector<double> vectors;
+  const std::array<double, 16> coutsias = CoutsiasMatrix(correlation);
+  std::vector<double> matrix(coutsias.begin(), coutsias.end());
+  if (!internal::SymmetricEigen(matrix, 4, values, vectors)) {
+    // The eigensolver did not converge: in practice a non-finite geometry,
+    // refused by Metric and BackTransform beforehand. The defined response is
+    // a zero value and a zero derivative row.
+    if (derivative != nullptr) {
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t a = 0; a < 3; ++a) {
+          derivative[3 * atoms[i] + a] = 0.0;
+        }
+      }
+    }
+    return 0.0;
+  }
+  // The eigenvalues ascend, so column 3 is the largest; q is that eigenvector
+  // with q[0] >= 0.
+  std::array<double, 4> q{vectors[0 * 4 + 3], vectors[1 * 4 + 3], vectors[2 * 4 + 3],
+                          vectors[3 * 4 + 3]};
+  if (q[0] < 0.0) {
+    for (double& value : q) {
+      value = -value;
+    }
+  }
+  double factor = 0.0;
+  double factorDerivative = 0.0;
+  ExponentialFactor(q[0], factor, factorDerivative);
+  const double weight = primitive.weight;
+  const std::size_t component = primitive.atoms[0];
+  const double result = weight * factor * q[1 + component];
+  if (derivative == nullptr) {
+    return result;
+  }
+  // The eigenvector derivative for each atom and component: dR has one row,
+  // dF follows from CoutsiasMatrix, and dq = sum_k q_k (q_k^T dF q)/(l0 - lk).
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t a = 0; a < 3; ++a) {
+      std::array<double, 9> dr{};
+      for (std::size_t b = 0; b < 3; ++b) {
+        dr[a * 3 + b] = y[3 * i + b];
+      }
+      const std::array<double, 16> df = CoutsiasMatrix(dr);
+      std::array<double, 4> dq{0.0, 0.0, 0.0, 0.0};
+      for (std::size_t k = 0; k < 3; ++k) {
+        double projection = 0.0;
+        for (std::size_t r0 = 0; r0 < 4; ++r0) {
+          for (std::size_t c0 = 0; c0 < 4; ++c0) {
+            projection += vectors[r0 * 4 + k] * df[r0 * 4 + c0] * q[c0];
+          }
+        }
+        const double gap = values[3] - values[k];
+        for (std::size_t r0 = 0; r0 < 4; ++r0) {
+          dq[r0] += vectors[r0 * 4 + k] * projection / gap;
+        }
+      }
+      derivative[3 * atoms[i] + a] =
+          weight * (factorDerivative * dq[0] * q[1 + component] + factor * dq[1 + component]);
+    }
+  }
+  return result;
+}
+
+/// The analytic second derivative of one rotation component with respect to
+/// every pair of Cartesian coordinates (n*3 x n*3, row-major, scaled by the
+/// primitive's weight).
+///
+/// The correlation R is linear in the coordinates, so d2F = 0; everything is
+/// the second-order perturbation of the 4x4 Coutsias eigenproblem, with the
+/// component's chain rule applied at the end. Near q0 = 1 the factor's second
+/// derivative is taken from its series (zero at the point).
+void RotationSecondDerivative(const Primitive& primitive, std::span<const std::size_t> atoms,
+                              std::span<const double> reference,
+                              std::span<const double> coordinates, std::vector<double>& out) {
+  const std::size_t n = atoms.size();
+  const std::size_t dimension = 3 * n;
+  out.assign(dimension * dimension, 0.0);
+  std::vector<double> x(dimension, 0.0);
+  std::vector<double> y(dimension, 0.0);
+  std::array<double, 3> cx{0.0, 0.0, 0.0};
+  std::array<double, 3> cy{0.0, 0.0, 0.0};
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t d = 0; d < 3; ++d) {
+      x[3 * i + d] = coordinates[3 * atoms[i] + d];
+      y[3 * i + d] = reference[3 * i + d];
+      cx[d] += x[3 * i + d] / static_cast<double>(n);
+      cy[d] += y[3 * i + d] / static_cast<double>(n);
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t d = 0; d < 3; ++d) {
+      x[3 * i + d] -= cx[d];
+      y[3 * i + d] -= cy[d];
+    }
+  }
+  std::array<double, 9> correlation{};
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t a = 0; a < 3; ++a) {
+      for (std::size_t b = 0; b < 3; ++b) {
+        correlation[a * 3 + b] += x[3 * i + a] * y[3 * i + b];
+      }
+    }
+  }
+  std::vector<double> values;
+  std::vector<double> vectors;
+  const std::array<double, 16> coutsias = CoutsiasMatrix(correlation);
+  std::vector<double> matrix(coutsias.begin(), coutsias.end());
+  if (!internal::SymmetricEigen(matrix, 4, values, vectors)) {
+    // The eigensolver did not converge: in practice a non-finite geometry.
+    // out is already zero, the defined response.
+    return;
+  }
+  std::array<double, 4> q{vectors[3], vectors[4 + 3], vectors[8 + 3], vectors[12 + 3]};
+  if (q[0] < 0.0) {
+    for (double& value : q) {
+      value = -value;
+    }
+  }
+  double factor = 0.0;
+  double factorDerivative = 0.0;
+  ExponentialFactor(q[0], factor, factorDerivative);
+  double factorSecond = 0.0;
+  {
+    const double near = q[0] - 1.0;
+    if (std::abs(near) >= 1e-8) {
+      const double sine = std::sqrt(1.0 - q[0] * q[0]);
+      const double angle = std::acos(q[0]);
+      factorSecond = -6.0 * q[0] / (sine * sine * sine * sine) +
+                     2.0 * angle / (sine * sine * sine) +
+                     6.0 * q[0] * q[0] * angle / (sine * sine * sine * sine * sine);
+    }
+  }
+  const double lambda0 = values[3];
+  const double weight = primitive.weight;
+  const std::size_t component = primitive.atoms[0];
+  // Per-perturbation data: g_p = dF(p), lambda_p, a_k(p) and dq(p). The
+  // target eigenvector is column 3 (the largest eigenvalue); the other three
+  // are columns 0..2.
+  const std::size_t perturbations = dimension;
+  std::vector<std::array<double, 16>> g(perturbations);
+  std::vector<double> lambdaFirst(perturbations, 0.0);
+  std::vector<std::array<double, 4>> aFirst;   // indices 1..3 = columns 0..2
+  std::vector<std::array<double, 4>> dq(perturbations);
+  aFirst.assign(perturbations, {0.0, 0.0, 0.0, 0.0});
+  for (std::size_t p = 0; p < perturbations; ++p) {
+    const std::size_t atom = p / 3;
+    const std::size_t direction = p % 3;
+    std::array<double, 9> dr{};
+    for (std::size_t b = 0; b < 3; ++b) {
+      dr[direction * 3 + b] = y[3 * atom + b];
+    }
+    g[p] = CoutsiasMatrix(dr);
+    double lambda = 0.0;
+    for (std::size_t r0 = 0; r0 < 4; ++r0) {
+      for (std::size_t c0 = 0; c0 < 4; ++c0) {
+        lambda += q[r0] * g[p][r0 * 4 + c0] * q[c0];
+      }
+    }
+    lambdaFirst[p] = lambda;
+    for (std::size_t k = 0; k < 3; ++k) {
+      double projection = 0.0;
+      for (std::size_t r0 = 0; r0 < 4; ++r0) {
+        for (std::size_t c0 = 0; c0 < 4; ++c0) {
+          projection += vectors[r0 * 4 + k] * g[p][r0 * 4 + c0] * q[c0];
+        }
+      }
+      aFirst[p][k + 1] = projection / (lambda0 - values[k]);
+      for (std::size_t r0 = 0; r0 < 4; ++r0) {
+        dq[p][r0] += vectors[r0 * 4 + k] * aFirst[p][k + 1];
+      }
+    }
+  }
+  std::vector<std::array<double, 4>> secondQ;  // b(0) = q^T d2q; b(k+1) = column k
+  secondQ.assign(perturbations * perturbations, {0.0, 0.0, 0.0, 0.0});
+  for (std::size_t p = 0; p < perturbations; ++p) {
+    for (std::size_t r0 = p; r0 < perturbations; ++r0) {
+      std::array<double, 4> b{0.0, 0.0, 0.0, 0.0};
+      for (std::size_t k = 0; k < 3; ++k) {
+        double gpdq = 0.0;
+        double grdq = 0.0;
+        for (std::size_t s = 0; s < 4; ++s) {
+          for (std::size_t c0 = 0; c0 < 4; ++c0) {
+            gpdq += vectors[s * 4 + k] * g[p][s * 4 + c0] * dq[r0][c0];
+            grdq += vectors[s * 4 + k] * g[r0][s * 4 + c0] * dq[p][c0];
+          }
+        }
+        b[k + 1] = (lambdaFirst[p] * aFirst[r0][k + 1] + lambdaFirst[r0] * aFirst[p][k + 1] -
+                    gpdq - grdq) /
+                   (values[k] - lambda0);
+      }
+      // The q component from normalisation: q.q = 1 gives q^T d2q = -sum a_k(p)a_k(r).
+      for (std::size_t k = 1; k < 4; ++k) {
+        b[0] -= aFirst[p][k] * aFirst[r0][k];
+      }
+      secondQ[p * perturbations + r0] = b;
+      secondQ[r0 * perturbations + p] = b;
+    }
+  }
+  for (std::size_t p = 0; p < perturbations; ++p) {
+    for (std::size_t r0 = 0; r0 < perturbations; ++r0) {
+      const std::array<double, 4>& b = secondQ[p * perturbations + r0];
+      // The second-order change of q in the standard basis: b0 q + sum b_k q_k.
+      std::array<double, 4> d2q{0.0, 0.0, 0.0, 0.0};
+      for (std::size_t c0 = 0; c0 < 4; ++c0) {
+        d2q[c0] = b[0] * q[c0];
+      }
+      for (std::size_t k = 0; k < 3; ++k) {
+        for (std::size_t c0 = 0; c0 < 4; ++c0) {
+          d2q[c0] += b[k + 1] * vectors[c0 * 4 + k];
+        }
+      }
+      const double value =
+          factorSecond * dq[p][0] * dq[r0][0] * q[1 + component] +
+          factorDerivative * (d2q[0] * q[1 + component] + dq[p][0] * dq[r0][1 + component] +
+                              dq[r0][0] * dq[p][1 + component]) +
+          factor * d2q[1 + component];
+      out[p * perturbations + r0] = weight * value;
+    }
+  }
+}
+
+double PrimitiveValue(const Primitive& primitive, std::span<const double> coordinates,
+                      std::span<const std::size_t> rigidAtoms,
+                      std::span<const double> rotationReference) {
   const auto& atoms = primitive.atoms;
   switch (primitive.kind) {
+    case PrimitiveKind::kCartesian:
+      return primitive.weight * coordinates[3 * atoms[1] + atoms[0]];
+    case PrimitiveKind::kTranslation: {
+      double sum = 0.0;
+      for (std::size_t atom : rigidAtoms) {
+        sum += coordinates[3 * atom + atoms[0]];
+      }
+      return sum / static_cast<double>(rigidAtoms.size());
+    }
+    case PrimitiveKind::kRotation:
+      return RotationValueAndDerivative(primitive, rigidAtoms, rotationReference, coordinates,
+                                        nullptr);
+    case PrimitiveKind::kLinearRotation: {
+      const UnitVector axis = Unit(Displacement(coordinates, atoms[1], atoms[2]));
+      const Vec3 e{{primitive.reference[0], primitive.reference[1], primitive.reference[2]}};
+      return primitive.weight * Dot(e, axis.direction);
+    }
     case PrimitiveKind::kBond:
     case PrimitiveKind::kInterFragmentBond:
       return Norm(Displacement(coordinates, atoms[0], atoms[1]));
@@ -145,7 +674,8 @@ double PrimitiveValue(const Primitive& primitive, std::span<const double> coordi
 
 /// Adds one primitive's analytic B row to \p row (3N values).
 void AddPrimitiveDerivative(const Primitive& primitive, std::span<const double> coordinates,
-                            double* row) {
+                            std::span<const std::size_t> rigidAtoms,
+                            std::span<const double> rotationReference, double* row) {
   const auto& atoms = primitive.atoms;
   const auto add = [row](std::size_t atom, const Vec3& derivative) {
     row[3 * atom] += derivative.value[0];
@@ -153,6 +683,29 @@ void AddPrimitiveDerivative(const Primitive& primitive, std::span<const double> 
     row[3 * atom + 2] += derivative.value[2];
   };
   switch (primitive.kind) {
+    case PrimitiveKind::kCartesian:
+      row[3 * atoms[1] + atoms[0]] += primitive.weight;
+      return;
+    case PrimitiveKind::kTranslation: {
+      const double share = 1.0 / static_cast<double>(rigidAtoms.size());
+      for (std::size_t atom : rigidAtoms) {
+        row[3 * atom + atoms[0]] += share;
+      }
+      return;
+    }
+    case PrimitiveKind::kRotation:
+      (void)RotationValueAndDerivative(primitive, rigidAtoms, rotationReference, coordinates, row);
+      return;
+    case PrimitiveKind::kLinearRotation: {
+      const UnitVector axis = Unit(Displacement(coordinates, atoms[1], atoms[2]));
+      const Vec3 e{{primitive.reference[0], primitive.reference[1], primitive.reference[2]}};
+      const double projection = Dot(e, axis.direction);
+      const Vec3 endDerivative =
+          Scale(Subtract(e, Scale(axis.direction, projection)), primitive.weight / axis.length);
+      add(atoms[1], endDerivative);
+      add(atoms[2], Scale(endDerivative, -1.0));
+      return;
+    }
     case PrimitiveKind::kBond:
     case PrimitiveKind::kInterFragmentBond: {
       const UnitVector u = Unit(Displacement(coordinates, atoms[0], atoms[1]));
@@ -223,11 +776,14 @@ void AddPrimitiveDerivative(const Primitive& primitive, std::span<const double> 
 
 /// The Wilson B matrix, nPrim x 3N row-major.
 std::vector<double> WilsonB(const std::vector<Primitive>& primitives,
-                            std::span<const double> coordinates) {
+                            std::span<const double> coordinates,
+                            const std::vector<std::vector<std::size_t>>& rigidAtoms,
+                            const std::vector<std::vector<double>>& rotationReferences) {
   const std::size_t dimension = coordinates.size();
   std::vector<double> b(primitives.size() * dimension, 0.0);
   for (std::size_t r = 0; r < primitives.size(); ++r) {
-    AddPrimitiveDerivative(primitives[r], coordinates, &b[r * dimension]);
+    AddPrimitiveDerivative(primitives[r], coordinates, rigidAtoms[r], rotationReferences[r],
+                           &b[r * dimension]);
   }
   return b;
 }
@@ -261,6 +817,14 @@ std::vector<std::size_t> FragmentLabels(
 Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
                                    std::span<const double> coordinates,
                                    InternalCoordinates& coordinatesOut, std::string& message) {
+  const CoordinateOptions options;
+  return Create(atomicNumbers, coordinates, options, coordinatesOut, message);
+}
+
+Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
+                                   std::span<const double> coordinates,
+                                   const CoordinateOptions& options,
+                                   InternalCoordinates& coordinatesOut, std::string& message) {
   message.clear();
   const std::size_t atomCount = atomicNumbers.size();
   if (atomCount == 0) {
@@ -288,18 +852,34 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
     }
   }
 
-  // Bonds by the covalent-radius rule.
+  // Bonds: the caller's list when supplied, the covalent-radius rule
+  // otherwise.
   std::vector<std::pair<std::size_t, std::size_t>> bonds;
-  for (std::size_t i = 0; i < atomCount; ++i) {
-    for (std::size_t j = i + 1; j < atomCount; ++j) {
-      const double distance = Norm(Displacement(coordinates, i, j));
-      if (distance <= radii[i] + radii[j] + kBondToleranceBohr) {
-        bonds.emplace_back(i, j);
+  if (!options.bonds.empty()) {
+    for (const auto& bond : options.bonds) {
+      if (static_cast<std::size_t>(bond[0]) >= atomCount ||
+          static_cast<std::size_t>(bond[1]) >= atomCount || bond[0] == bond[1]) {
+        message = "a bond names an invalid atom pair";
+        return Status::kInvalidArgument;
+      }
+      const std::size_t first = std::min(bond[0], bond[1]);
+      const std::size_t second = std::max(bond[0], bond[1]);
+      bonds.emplace_back(first, second);
+    }
+    std::sort(bonds.begin(), bonds.end());
+    bonds.erase(std::unique(bonds.begin(), bonds.end()), bonds.end());
+  } else {
+    for (std::size_t i = 0; i < atomCount; ++i) {
+      for (std::size_t j = i + 1; j < atomCount; ++j) {
+        const double distance = Norm(Displacement(coordinates, i, j));
+        if (distance <= radii[i] + radii[j] + kBondToleranceBohr) {
+          bonds.emplace_back(i, j);
+        }
       }
     }
   }
   std::vector<std::pair<std::size_t, std::size_t>> interFragment;
-  while (true) {
+  while (!options.tric) {
     const std::vector<std::size_t> labels = FragmentLabels(atomCount, bonds);
     std::vector<std::size_t> distinct;
     for (std::size_t label : labels) {
@@ -427,14 +1007,297 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
     }
   }
 
+  // TRIC: per-fragment rigid-body coordinates on top of the valence set.
+  std::vector<std::vector<std::size_t>> rigidAtoms(primitives.size());
+  std::vector<std::vector<double>> rotationReferences(primitives.size());
+  if (options.tric) {
+    const std::vector<std::size_t> labels = FragmentLabels(atomCount, bonds);
+    std::vector<std::vector<std::size_t>> fragments;
+    for (std::size_t atom = 0; atom < atomCount; ++atom) {
+      auto found = fragments.end();
+      for (auto it = fragments.begin(); it != fragments.end(); ++it) {
+        if (labels[(*it)[0]] == labels[atom]) {
+          found = it;
+          break;
+        }
+      }
+      if (found == fragments.end()) {
+        fragments.push_back({atom});
+      } else {
+        found->push_back(atom);
+      }
+    }
+    const double linearBar = kLinearAngleDegrees * std::numbers::pi / 180.0;
+    for (const auto& fragment : fragments) {
+      const std::size_t n = fragment.size();
+      // The centroid and the RMS radius about it, at the build geometry.
+      std::array<double, 3> centroid{0.0, 0.0, 0.0};
+      for (std::size_t atom : fragment) {
+        for (std::size_t d = 0; d < 3; ++d) {
+          centroid[d] += coordinates[3 * atom + d] / static_cast<double>(n);
+        }
+      }
+      double radiusSquared = 0.0;
+      for (std::size_t atom : fragment) {
+        double distanceSquared = 0.0;
+        for (std::size_t d = 0; d < 3; ++d) {
+          const double difference = coordinates[3 * atom + d] - centroid[d];
+          distanceSquared += difference * difference;
+        }
+        radiusSquared += distanceSquared;
+      }
+      const double radius = std::sqrt(radiusSquared / static_cast<double>(n));
+      if (n == 1) {
+        for (std::size_t component = 0; component < 3; ++component) {
+          Primitive primitive;
+          primitive.kind = PrimitiveKind::kCartesian;
+          primitive.atoms = {component, fragment[0], 0, 0};
+          primitives.push_back(primitive);
+          rigidAtoms.emplace_back();
+          rotationReferences.emplace_back();
+        }
+        continue;
+      }
+      for (std::size_t component = 0; component < 3; ++component) {
+        Primitive primitive;
+        primitive.kind = PrimitiveKind::kTranslation;
+        primitive.atoms = {component, 0, 0, 0};
+        primitives.push_back(primitive);
+        rigidAtoms.push_back(fragment);
+        rotationReferences.emplace_back();
+      }
+      // Linear by the same rule the linear-bend pairs use: two atoms, or
+      // every bonded angle above the bar.
+      bool linear = n == 2;
+      if (!linear) {
+        bool anyAngle = false;
+        bool allObtuse = true;
+        for (const auto& bond : bonds) {
+          const std::size_t j = bond.first;
+          const std::size_t k = bond.second;
+          if (labels[j] != labels[fragment[0]]) {
+            continue;
+          }
+          for (std::size_t i : neighbours[j]) {
+            if (i == k) {
+              continue;
+            }
+            anyAngle = true;
+            if (Angle(AtomPosition(coordinates, i), AtomPosition(coordinates, j),
+                      AtomPosition(coordinates, k)) <= linearBar) {
+              allObtuse = false;
+            }
+          }
+        }
+        linear = anyAngle && allObtuse;
+      }
+      if (linear) {
+        // The two end atoms: the farthest pair.
+        std::size_t endFirst = fragment[0];
+        std::size_t endSecond = fragment.back();
+        double best = -1.0;
+        for (std::size_t a = 0; a < n; ++a) {
+          for (std::size_t b = a + 1; b < n; ++b) {
+            const double distance =
+                Norm(Displacement(coordinates, fragment[a], fragment[b]));
+            if (distance > best) {
+              best = distance;
+              endFirst = fragment[a];
+              endSecond = fragment[b];
+            }
+          }
+        }
+        const UnitVector axis = Unit(Displacement(coordinates, endFirst, endSecond));
+        std::array<double, 3> trial = {0.0, 0.0, 0.0};
+        std::size_t smallest = 0;
+        for (std::size_t d = 1; d < 3; ++d) {
+          if (std::abs(axis.direction.value[d]) < std::abs(axis.direction.value[smallest])) {
+            smallest = d;
+          }
+        }
+        trial[smallest] = 1.0;
+        const Vec3 trialVector{{trial[0], trial[1], trial[2]}};
+        const Vec3 e1 =
+            Unit(Subtract(trialVector, Scale(axis.direction, Dot(trialVector, axis.direction))))
+                .direction;
+        const Vec3 e2 = Cross(axis.direction, e1);
+        for (std::size_t component = 0; component < 2; ++component) {
+          const Vec3& e = component == 0 ? e1 : e2;
+          Primitive primitive;
+          primitive.kind = PrimitiveKind::kLinearRotation;
+          primitive.atoms = {component, endFirst, endSecond, 0};
+          primitive.reference = {e.value[0], e.value[1], e.value[2]};
+          primitive.weight = radius;
+          primitives.push_back(primitive);
+          rigidAtoms.emplace_back();
+          rotationReferences.emplace_back();
+        }
+        continue;
+      }
+      // A non-linear fragment: the three rotation components about its
+      // centroid, with the fragment's centred geometry as the reference.
+      std::vector<double> reference(3 * n, 0.0);
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t d = 0; d < 3; ++d) {
+          reference[3 * i + d] = coordinates[3 * fragment[i] + d] - centroid[d];
+        }
+      }
+      for (std::size_t component = 0; component < 3; ++component) {
+        Primitive primitive;
+        primitive.kind = PrimitiveKind::kRotation;
+        primitive.atoms = {component, 0, 0, 0};
+        primitive.weight = radius;
+        primitives.push_back(primitive);
+        rigidAtoms.push_back(fragment);
+        rotationReferences.push_back(reference);
+      }
+    }
+  }
+
   coordinatesOut.atomicNumbers_ = std::vector<int>(atomicNumbers.begin(), atomicNumbers.end());
   coordinatesOut.primitives_ = std::move(primitives);
+  coordinatesOut.rigidAtoms_ = std::move(rigidAtoms);
+  coordinatesOut.rotationReferences_ = std::move(rotationReferences);
   return Status::kOk;
 }
 
 std::size_t InternalCoordinates::AtomCount() const noexcept { return atomicNumbers_.size(); }
 
 std::size_t InternalCoordinates::PrimitiveCount() const noexcept { return primitives_.size(); }
+
+std::span<const std::size_t> InternalCoordinates::RigidAtoms(std::size_t primitive) const noexcept {
+  return rigidAtoms_[primitive];
+}
+
+bool InternalCoordinates::NeedsRebuild(std::span<const double> coordinates) const {
+  constexpr double kLowerDegrees = 174.0;
+  constexpr double kUpperDegrees = 176.0;
+  const double lower = kLowerDegrees * std::numbers::pi / 180.0;
+  const double upper = kUpperDegrees * std::numbers::pi / 180.0;
+  for (const Primitive& primitive : primitives_) {
+    const auto& atoms = primitive.atoms;
+    if (primitive.kind == PrimitiveKind::kAngle) {
+      const double angle = Angle(AtomPosition(coordinates, atoms[0]),
+                                 AtomPosition(coordinates, atoms[1]),
+                                 AtomPosition(coordinates, atoms[2]));
+      if (angle > upper) {
+        return true;
+      }
+    } else if (primitive.kind == PrimitiveKind::kLinearBendX) {
+      const double angle = Angle(AtomPosition(coordinates, atoms[0]),
+                                 AtomPosition(coordinates, atoms[1]),
+                                 AtomPosition(coordinates, atoms[2]));
+      if (angle < lower) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::vector<double> InternalCoordinates::SecondDerivative(std::size_t primitive,
+                                                         std::span<const double> coordinates) const {
+  const std::size_t dimension = coordinates.size();
+  std::vector<double> second(dimension * dimension, 0.0);
+  const Primitive& kind = primitives_[primitive];
+  if (kind.kind == PrimitiveKind::kRotation) {
+    std::vector<double> local;
+    RotationSecondDerivative(kind, rigidAtoms_[primitive], rotationReferences_[primitive],
+                             coordinates, local);
+    const auto& atoms = rigidAtoms_[primitive];
+    for (std::size_t p = 0; p < atoms.size(); ++p) {
+      for (std::size_t a = 0; a < 3; ++a) {
+        for (std::size_t q = 0; q < atoms.size(); ++q) {
+          for (std::size_t b = 0; b < 3; ++b) {
+            second[(3 * atoms[p] + a) * dimension + 3 * atoms[q] + b] =
+                local[(3 * p + a) * 3 * atoms.size() + 3 * q + b];
+          }
+        }
+      }
+    }
+    return second;
+  }
+  if (kind.kind == PrimitiveKind::kBond || kind.kind == PrimitiveKind::kInterFragmentBond ||
+      kind.kind == PrimitiveKind::kAngle || kind.kind == PrimitiveKind::kLinearBendX ||
+      kind.kind == PrimitiveKind::kLinearBendY || kind.kind == PrimitiveKind::kDihedral) {
+    const Dual2 dual = DualPrimitiveValue(kind, coordinates);
+    std::size_t used = 2;
+    if (kind.kind == PrimitiveKind::kAngle || kind.kind == PrimitiveKind::kLinearBendX ||
+        kind.kind == PrimitiveKind::kLinearBendY) {
+      used = 3;
+    } else if (kind.kind == PrimitiveKind::kDihedral) {
+      used = 4;
+    }
+    for (std::size_t p = 0; p < used; ++p) {
+      for (std::size_t a = 0; a < 3; ++a) {
+        for (std::size_t q = 0; q < used; ++q) {
+          for (std::size_t b = 0; b < 3; ++b) {
+            second[(3 * kind.atoms[p] + a) * dimension + 3 * kind.atoms[q] + b] =
+                dual.hessian[(3 * p + a) * 12 + 3 * q + b];
+          }
+        }
+      }
+    }
+    return second;
+  }
+  if (kind.kind == PrimitiveKind::kLinearRotation) {
+    // d2(e . u)/dr2 = -[(e.u)(I - u uT) + u wT + w uT]/r^2 with w = e - u(e.u),
+    // for r = x_first - x_second; the end atoms carry the signs.
+    const std::size_t first = kind.atoms[1];
+    const std::size_t secondAtom = kind.atoms[2];
+    const Vec3 e{{kind.reference[0], kind.reference[1], kind.reference[2]}};
+    const UnitVector axis = Unit(Displacement(coordinates, first, secondAtom));
+    const double projection = Dot(e, axis.direction);
+    const Vec3 w = Subtract(e, Scale(axis.direction, projection));
+    std::array<std::array<double, 3>, 3> m{};
+    for (std::size_t a = 0; a < 3; ++a) {
+      for (std::size_t b = 0; b < 3; ++b) {
+        const double identity = a == b ? 1.0 : 0.0;
+        m[a][b] = -kind.weight *
+                  (projection * (identity - axis.direction.value[a] * axis.direction.value[b]) +
+                   axis.direction.value[a] * w.value[b] + w.value[a] * axis.direction.value[b]) /
+                  (axis.length * axis.length);
+      }
+    }
+    const std::size_t ends[2] = {first, secondAtom};
+    for (std::size_t p = 0; p < 2; ++p) {
+      for (std::size_t q = 0; q < 2; ++q) {
+        const double sign = p == q ? 1.0 : -1.0;
+        for (std::size_t a = 0; a < 3; ++a) {
+          for (std::size_t b = 0; b < 3; ++b) {
+            second[(3 * ends[p] + a) * dimension + 3 * ends[q] + b] = sign * m[a][b];
+          }
+        }
+      }
+    }
+    return second;
+  }
+  return second;
+}
+
+void InternalCoordinates::RefreshReferences(std::span<const double> coordinates) {
+  for (std::size_t r = 0; r < primitives_.size(); ++r) {
+    if (primitives_[r].kind != PrimitiveKind::kRotation) {
+      continue;
+    }
+    std::vector<double>& reference = rotationReferences_[r];
+    const auto& atoms = rigidAtoms_[r];
+    const std::size_t n = atoms.size();
+    reference.assign(3 * n, 0.0);
+    std::array<double, 3> centroid{0.0, 0.0, 0.0};
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t d = 0; d < 3; ++d) {
+        reference[3 * i + d] = coordinates[3 * atoms[i] + d];
+        centroid[d] += reference[3 * i + d] / static_cast<double>(n);
+      }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t d = 0; d < 3; ++d) {
+        reference[3 * i + d] -= centroid[d];
+      }
+    }
+  }
+}
 
 std::span<const Primitive> InternalCoordinates::Primitives() const noexcept {
   return primitives_;
@@ -443,7 +1306,8 @@ std::span<const Primitive> InternalCoordinates::Primitives() const noexcept {
 std::vector<double> InternalCoordinates::Values(std::span<const double> coordinates) const {
   std::vector<double> values(primitives_.size(), 0.0);
   for (std::size_t r = 0; r < primitives_.size(); ++r) {
-    values[r] = PrimitiveValue(primitives_[r], coordinates);
+    values[r] = PrimitiveValue(primitives_[r], coordinates, rigidAtoms_[r],
+                               rotationReferences_[r]);
   }
   return values;
 }
@@ -473,7 +1337,7 @@ Status InternalCoordinates::Metric(std::span<const double> coordinates, Internal
     return Status::kOk;
   }
   const std::size_t n = primitives_.size();
-  metric.wilsonB = WilsonB(primitives_, coordinates);
+  metric.wilsonB = WilsonB(primitives_, coordinates, rigidAtoms_, rotationReferences_);
   std::vector<double> g(n * n, 0.0);
   for (std::size_t i = 0; i < n; ++i) {
     for (std::size_t j = i; j < n; ++j) {

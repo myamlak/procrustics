@@ -138,6 +138,120 @@ class UnconvergedHessianSurface final : public Surface {
   Surface& inner_;
 };
 
+/// A CO2-like force field: two harmonic C-O bonds and a bending term with its
+/// minimum at the linear geometry, E = k_theta (1 + cos angle), with the
+/// analytic gradient.
+class LinearBendingSurface final : public Surface {
+ public:
+  static constexpr double kBondLength = 2.2;  // Bohr
+  static constexpr double kBondForce = 1.0;
+  static constexpr double kBendForce = 1.0;
+
+  static double Energy(std::span<const double> x) {
+    // Atom order O, C, O: the carbon is the centre.
+    const std::array<double, 3> carbon{x[3], x[4], x[5]};
+    constexpr std::array<std::size_t, 2> arms{0, 2};
+    double energy = 0.0;
+    std::array<double, 3> unit[2]{};
+    for (std::size_t arm = 0; arm < 2; ++arm) {
+      std::array<double, 3> d{};
+      for (std::size_t k = 0; k < 3; ++k) {
+        d[k] = x[3 * arms[arm] + k] - carbon[k];
+      }
+      const double r = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+      const double stretch = r - kBondLength;
+      energy += 0.5 * kBondForce * stretch * stretch;
+      for (std::size_t k = 0; k < 3; ++k) {
+        unit[arm][k] = d[k] / r;
+      }
+    }
+    const double cosine = unit[0][0] * unit[1][0] + unit[0][1] * unit[1][1] +
+                          unit[0][2] * unit[1][2];
+    return energy + kBendForce * (1.0 + cosine);
+  }
+
+  /// The analytic gradient: the two bonds and the angle at the carbon, with
+  /// the Bakken-Helgaker angle derivative.
+  static std::vector<double> Gradient(std::span<const double> x) {
+    constexpr std::array<std::size_t, 2> arms{0, 2};
+    std::vector<double> gradient(9, 0.0);
+    const std::array<double, 3> carbon{x[3], x[4], x[5]};
+    std::array<std::array<double, 3>, 2> unit{};
+    std::array<double, 2> length{};
+    for (std::size_t arm = 0; arm < 2; ++arm) {
+      std::array<double, 3> d{};
+      for (std::size_t k = 0; k < 3; ++k) {
+        d[k] = x[3 * arms[arm] + k] - carbon[k];
+      }
+      const double r = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+      length[arm] = r;
+      for (std::size_t k = 0; k < 3; ++k) {
+        unit[arm][k] = d[k] / r;
+      }
+      const double force = kBondForce * (r - kBondLength);
+      for (std::size_t k = 0; k < 3; ++k) {
+        gradient[3 * arms[arm] + k] += force * unit[arm][k];
+        gradient[3 + k] -= force * unit[arm][k];
+      }
+    }
+    const double cosine = unit[0][0] * unit[1][0] + unit[0][1] * unit[1][1] +
+                          unit[0][2] * unit[1][2];
+    const double sine = std::sqrt(std::max(1.0 - cosine * cosine, 1e-30));
+    const double weight = -kBendForce * sine;  // dE/dtheta for k (1 + cos theta)
+    for (std::size_t k = 0; k < 3; ++k) {
+      const double du = (cosine * unit[0][k] - unit[1][k]) / (length[0] * sine);
+      const double dv = (cosine * unit[1][k] - unit[0][k]) / (length[1] * sine);
+      gradient[k] += weight * du;
+      gradient[6 + k] += weight * dv;
+      gradient[3 + k] -= weight * (du + dv);
+    }
+    return gradient;
+  }
+
+  /// A central-difference Cartesian Hessian of the analytic gradient at x
+  /// (step 1e-5, symmetrised), for the caller-supplied initial-Hessian path.
+  static std::vector<double> Hessian(std::span<const double> x) {
+    constexpr double kH = 1e-5;
+    std::vector<double> h(81, 0.0);
+    for (std::size_t c = 0; c < 9; ++c) {
+      std::vector<double> plus(x.begin(), x.end());
+      std::vector<double> minus(x.begin(), x.end());
+      plus[c] += kH;
+      minus[c] -= kH;
+      const std::vector<double> gp = Gradient(plus);
+      const std::vector<double> gm = Gradient(minus);
+      for (std::size_t r = 0; r < 9; ++r) {
+        h[r * 9 + c] = (gp[r] - gm[r]) / (2.0 * kH);
+      }
+    }
+    std::vector<double> symmetric(81, 0.0);
+    for (std::size_t r = 0; r < 9; ++r) {
+      for (std::size_t c = 0; c < 9; ++c) {
+        symmetric[r * 9 + c] = 0.5 * (h[r * 9 + c] + h[c * 9 + r]);
+      }
+    }
+    return symmetric;
+  }
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    point = SurfacePoint{};
+    message.clear();
+    if (coordinates.size() != 9) {
+      message = "the surface takes three atoms";
+      return Status::kInvalidArgument;
+    }
+    point.energy = Energy(coordinates);
+    point.converged = true;
+    point.fulfilled = Request::kEnergy;
+    if (HasRequest(request, Request::kGradient)) {
+      point.gradient = Gradient(coordinates);
+      point.fulfilled = point.fulfilled | Request::kGradient;
+    }
+    return Status::kOk;
+  }
+};
+
 /// A Surface whose energy is not finite: numbers the optimiser must refuse
 /// rather than use.
 class NonFiniteSurface final : public Surface {
@@ -606,15 +720,80 @@ TEST(Optimizer, AnUnconvergedTrialIsRejectedAndRetried) {
   EXPECT_GE(result.notes.rejectedSteps, 3U);
 }
 
-TEST(Optimizer, RefusesTricCoordinates) {
+TEST(Optimizer, RebuildsTheCoordinateSetAtALinearMinimum) {
+  // R3: a CO2-like force field whose minimum is linear, from a 170-degree
+  // start. The bent classification rebuilds once the angle passes 176
+  // degrees, the rebuilt set gets the model Hessian, and the run reaches the
+  // linear minimum.
+  LinearBendingSurface surface;
+  const std::vector<int> atomicNumbers = {8, 6, 8};
+  constexpr double kPi = 3.14159265358979323846;
+  const double beta = 85.0 * kPi / 180.0;  // angle O-C-O = 2 beta = 170 degrees
+  const std::vector<double> start = {-LinearBendingSurface::kBondLength * std::sin(beta),
+                                     LinearBendingSurface::kBondLength * std::cos(beta),
+                                     0.0,
+                                     0.0,
+                                     0.0,
+                                     0.0,
+                                     LinearBendingSurface::kBondLength * std::sin(beta),
+                                     LinearBendingSurface::kBondLength * std::cos(beta),
+                                     0.0};
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, OptimizerOptions{});
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_EQ(result.notes.coordinateRebuilds, 1U);
+  EXPECT_LE(std::abs(result.energy), 1e-10);
+  RecordProperty("rebuild_linear_minimum_steps", std::to_string(result.trajectory.size() - 1));
+}
+
+TEST(Optimizer, RebuildKeepsTheCallerHessian) {
+  // The same rebuild with a caller-supplied Cartesian Hessian: the Hessian is
+  // transformed again with the K term at the rebuilt geometry and keeps its
+  // analytic provenance instead of being replaced by the model Hessian.
+  LinearBendingSurface surface;
+  const std::vector<int> atomicNumbers = {8, 6, 8};
+  constexpr double kPi = 3.14159265358979323846;
+  const double beta = 85.0 * kPi / 180.0;
+  const std::vector<double> start = {-LinearBendingSurface::kBondLength * std::sin(beta),
+                                     LinearBendingSurface::kBondLength * std::cos(beta),
+                                     0.0,
+                                     0.0,
+                                     0.0,
+                                     0.0,
+                                     LinearBendingSurface::kBondLength * std::sin(beta),
+                                     LinearBendingSurface::kBondLength * std::cos(beta),
+                                     0.0};
+  OptimizerOptions options;
+  options.initialHessian = LinearBendingSurface::Hessian(start);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_GE(result.notes.coordinateRebuilds, 1U);
+  EXPECT_LE(std::abs(result.energy), 1e-10);
+  ASSERT_GE(result.trajectory.size(), 2U);
+  EXPECT_EQ(result.trajectory.front().hessianSource, HessianSource::kAnalytic);
+  bool reTransformed = false;
+  for (std::size_t i = 1; i < result.trajectory.size(); ++i) {
+    if (result.trajectory[i].hessianSource == HessianSource::kAnalytic) {
+      reTransformed = true;
+    }
+  }
+  EXPECT_TRUE(reTransformed);
+}
+
+TEST(Optimizer, MinimisesInTricCoordinates) {
+  // TRIC is the default; the row runs it explicitly too, from a displaced
+  // start, and requires the same minimum as the other coordinate systems.
   const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
   ModelAdapter surface(morse, 9);
   const std::vector<int> atomicNumbers = {8, 1, 1};
-  const std::vector<double> start = morse.ReferenceGeometry();
+  std::vector<double> start = morse.ReferenceGeometry();
+  for (double& value : start) {
+    value *= 1.1;
+  }
   OptimizerOptions options;
   options.coordinates = Coordinates::kTric;
   const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
-  EXPECT_EQ(result.status, Status::kUnsupported);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_NEAR(result.energy, morse.MinimumEnergy(), 1e-8);
 }
 
 TEST(Optimizer, FindsTheQuadraticSaddle) {

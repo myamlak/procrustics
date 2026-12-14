@@ -20,12 +20,11 @@ namespace procrustics {
 /// The coordinate system the optimiser steps in.
 /// \ingroup procrustics-optimizer
 enum class Coordinates : std::uint8_t {
-  /// Translation-rotation internal coordinates. The v1 default; not served by
-  /// this release yet (refused with Status::kUnsupported), and the default
-  /// flips to it when it lands.
+  /// Translation-rotation internal coordinates, the default: per-fragment
+  /// rigid-body coordinates on top of the valence primitives.
   kTric = 0,
-  /// Delocalised redundant internal coordinates: the always-available default
-  /// until kTric lands.
+  /// Delocalised redundant internal coordinates with inter-fragment bonds:
+  /// kept as the control arm and for continuity.
   kRedundantInternal = 1,
   /// Cartesian steps with the rigid-body motions projected out.
   kCartesian = 2,
@@ -227,7 +226,7 @@ struct OptimizationResult {
 /// \ingroup procrustics-optimizer
 struct OptimizerOptions {
   /// The coordinate system to step in.
-  Coordinates coordinates = Coordinates::kRedundantInternal;
+  Coordinates coordinates = Coordinates::kTric;
   /// The stationary point to find.
   Target target = Target::kMinimum;
   /// The convergence profile; kCustom reads custom.
