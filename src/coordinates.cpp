@@ -170,18 +170,6 @@ Dual2 operator-(const Dual2& left, const Dual2& right) {
   return out;
 }
 
-Dual2 operator-(const Dual2& value) {
-  Dual2 out;
-  out.value = -value.value;
-  for (std::size_t i = 0; i < 12; ++i) {
-    out.gradient[i] = -value.gradient[i];
-  }
-  for (std::size_t i = 0; i < 144; ++i) {
-    out.hessian[i] = -value.hessian[i];
-  }
-  return out;
-}
-
 Dual2 operator*(const Dual2& left, const Dual2& right) {
   Dual2 out;
   out.value = left.value * right.value;
