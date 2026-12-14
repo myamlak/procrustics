@@ -215,11 +215,9 @@ double DistanceSquared(std::span<const double> positions, std::size_t i, std::si
   return dx * dx + dy * dy + dz * dz;
 }
 
-/// The kind-free model Hessian (the design's kUnit) in primitive space: bond
-/// 0.5, angle and linear bend 0.2, dihedral 0.1, and the Cartesian and
-/// rigid-body coordinates 1.0, Eh/Bohr^2 on the diagonal. The constants are
-/// the v1 model's; the design's prose gives the rigid coordinates the 0.05 of
-/// the Lindh model, but the LJ gates are measured with 1.0.
+/// The kind-free model Hessian (kUnit) in primitive space: bond 0.5, angle
+/// and linear bend 0.2, dihedral 0.1, and the Cartesian and rigid-body
+/// coordinates 1.0, Eh/Bohr^2 on the diagonal.
 std::vector<double> UnitModelHessian(const InternalCoordinates& coordinates) {
   const std::size_t n = coordinates.PrimitiveCount();
   std::vector<double> hessian(n * n, 0.0);
@@ -435,8 +433,8 @@ bool BfgsUpdate(std::vector<double>& hessian, const std::vector<double>& s,
                 const std::vector<double>& y, std::size_t n) {
   const double sy = Dot(s, y);
   // The skip test is relative: s.y <= 1e-8 |s| |y|. An absolute 1e-12 skips
-  // almost every update once the steps are small (192 of 200 on LJ13 in the
-  // design's measurement), freezing the Hessian far from the minimum.
+  // almost every update once the steps are small (192 of 200 updates on
+  // LJ13), freezing the Hessian far from the minimum.
   if (sy <= 1e-8 * NormOf(s) * NormOf(y) || sy <= 0.0) {
     return false;
   }
