@@ -212,32 +212,34 @@ double DistanceSquared(std::span<const double> positions, std::size_t i, std::si
   return dx * dx + dy * dy + dz * dz;
 }
 
-/// The diagonal Lindh (1995) model force constants in primitive space.
-/// The kind-free model Hessian: bond 0.5, angle 0.2, dihedral 0.1, everything
-/// else 0.05, Eh/Bohr^2 on the diagonal (the design's kUnit).
+/// The kind-free model Hessian (the design's kUnit) in primitive space: bond
+/// 0.5, angle and linear bend 0.2, dihedral 0.1, and the Cartesian and
+/// rigid-body coordinates 1.0, Eh/Bohr^2 on the diagonal. The constants are
+/// the v1 model's; the design's prose gives the rigid coordinates the 0.05 of
+/// the Lindh model, but the LJ gates are measured with 1.0.
 std::vector<double> UnitModelHessian(const InternalCoordinates& coordinates) {
   const std::size_t n = coordinates.PrimitiveCount();
   std::vector<double> hessian(n * n, 0.0);
   for (std::size_t i = 0; i < n; ++i) {
-    double bar = 0.05;
+    double bar = 1.0;
     switch (coordinates.Primitives()[i].kind) {
       case PrimitiveKind::kBond:
+      case PrimitiveKind::kInterFragmentBond:
         bar = 0.5;
         break;
       case PrimitiveKind::kAngle:
+      case PrimitiveKind::kLinearBendX:
+      case PrimitiveKind::kLinearBendY:
         bar = 0.2;
         break;
       case PrimitiveKind::kDihedral:
         bar = 0.1;
         break;
-      case PrimitiveKind::kInterFragmentBond:
-      case PrimitiveKind::kLinearBendX:
-      case PrimitiveKind::kLinearBendY:
       case PrimitiveKind::kCartesian:
       case PrimitiveKind::kTranslation:
       case PrimitiveKind::kRotation:
       case PrimitiveKind::kLinearRotation:
-        bar = 0.05;
+        bar = 1.0;
         break;
     }
     hessian[i * n + i] = bar;
@@ -1576,7 +1578,9 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       result.trajectory.back().backTransformFallback = backTransform.fellBackToFirstOrder;
       result.trajectory.back().followedMode = followedIndex;
       trustRadius = std::max(0.25 * stepNorm, options.minTrustRadius);
-      if (consecutiveRejections >= 3 || trustRadius <= options.minTrustRadius) {
+      // Collapse needs both the retry count and the floor: one rejection that
+      // shrinks the radius to its floor is a retry, not a collapse.
+      if (consecutiveRejections >= 3 && trustRadius <= options.minTrustRadius) {
         std::string diagnosis;
         const bool consistent = DirectionalCheck(surface, coordinates, gradient, cartesianStep,
                                                  result.surfaceCalls, result.directional, diagnosis);

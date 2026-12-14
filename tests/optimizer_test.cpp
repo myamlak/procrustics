@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <numbers>
 #include <span>
@@ -12,6 +13,7 @@
 
 #include "model_surfaces.hpp"
 #include "procrustics/optimizer.hpp"
+#include "symmetric_eigen.hpp"
 
 namespace procrustics {
 namespace {
@@ -411,6 +413,150 @@ double LargestForce(std::span<const double> gradient) {
   return largest;
 }
 
+/// The reduced-unit LJ oracle profile: forces at 0.3 * dist * lambda_min and
+/// steps at dist, with dist = 1e-8 Bohr from the Newton reference.
+Criteria OracleProfile(double lambdaMin, double distance = 1e-8) {
+  Criteria criteria;
+  criteria.maxForce = 0.3 * distance * lambdaMin;
+  criteria.rmsForce = criteria.maxForce;
+  criteria.maxStep = distance;
+  criteria.rmsStep = distance;
+  criteria.energyChange = 1e-13;
+  return criteria;
+}
+
+/// The Newton reference of an LJ cluster from the 0.99-scaled start: the
+/// stationary point, its energy and the smallest non-zero Hessian eigenvalue.
+struct NewtonReference {
+  std::vector<double> coordinates;
+  double energy = 0.0;
+  double lambdaMin = 0.0;
+};
+
+NewtonReference NewtonReferenceOf(const testing::LennardJonesCluster& cluster) {
+  const std::size_t n = cluster.Dimension();
+  std::vector<double> x = cluster.Positions();
+  for (double& value : x) {
+    value *= 0.99;
+  }
+  testing::OraclePoint point = cluster.Evaluate(x);
+  for (int iteration = 0; iteration < 60; ++iteration) {
+    if (LargestForce(point.gradient) < 1e-13) {
+      break;
+    }
+    std::vector<double> matrix = point.hessian;
+    std::vector<double> values;
+    std::vector<double> vectors;
+    EXPECT_TRUE(internal::SymmetricEigen(matrix, n, values, vectors));
+    std::vector<double> shift(n, 0.0);
+    for (std::size_t k = 0; k < n; ++k) {
+      if (std::abs(values[k]) <= 1e-6) {
+        continue;
+      }
+      double projection = 0.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        projection += vectors[i * n + k] * point.gradient[i];
+      }
+      for (std::size_t i = 0; i < n; ++i) {
+        shift[i] += vectors[i * n + k] * projection / values[k];
+      }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      x[i] -= shift[i];
+    }
+    point = cluster.Evaluate(x);
+  }
+  NewtonReference reference;
+  reference.coordinates = x;
+  reference.energy = point.energy;
+  std::vector<double> matrix = point.hessian;
+  std::vector<double> values;
+  std::vector<double> vectors;
+  EXPECT_TRUE(internal::SymmetricEigen(matrix, n, values, vectors));
+  double smallest = 1e30;
+  for (double value : values) {
+    if (value > 1e-6) {
+      smallest = std::min(smallest, value);
+    }
+  }
+  reference.lambdaMin = smallest;
+  return reference;
+}
+
+/// The bond list of a cluster start: every pair within 1.3 sigma of the pair
+/// minimum, the LJ gate's connectivity rule.
+std::vector<std::array<std::uint32_t, 2>> ClusterBonds(
+    const testing::LennardJonesCluster& cluster) {
+  const double cutoff = 1.3 * std::pow(2.0, 1.0 / 6.0);
+  const std::vector<double>& x = cluster.Positions();
+  std::vector<std::array<std::uint32_t, 2>> bonds;
+  for (std::size_t i = 0; i < cluster.AtomCount(); ++i) {
+    for (std::size_t j = i + 1; j < cluster.AtomCount(); ++j) {
+      double squared = 0.0;
+      for (std::size_t d = 0; d < 3; ++d) {
+        const double difference = x[3 * i + d] - x[3 * j + d];
+        squared += difference * difference;
+      }
+      if (std::sqrt(squared) < cutoff) {
+        bonds.push_back({static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j)});
+      }
+    }
+  }
+  return bonds;
+}
+
+/// The largest distance between x and ref after the best proper rotation
+/// (Horn's quaternion: the top eigenvector of the 4x4 matrix built from the
+/// correlation S = sum_i x_i ref_i^T).
+double KabschDistance(std::span<const double> x, std::span<const double> ref) {
+  const std::size_t n = x.size() / 3;
+  std::array<double, 3> xc{0.0, 0.0, 0.0};
+  std::array<double, 3> rc{0.0, 0.0, 0.0};
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t d = 0; d < 3; ++d) {
+      xc[d] += x[3 * i + d] / static_cast<double>(n);
+      rc[d] += ref[3 * i + d] / static_cast<double>(n);
+    }
+  }
+  double s[3][3] = {};
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t a = 0; a < 3; ++a) {
+      for (std::size_t b = 0; b < 3; ++b) {
+        s[a][b] += (x[3 * i + a] - xc[a]) * (ref[3 * i + b] - rc[b]);
+      }
+    }
+  }
+  std::vector<double> matrix = {
+      s[0][0] + s[1][1] + s[2][2], s[1][2] - s[2][1], s[2][0] - s[0][2], s[0][1] - s[1][0],
+      s[1][2] - s[2][1], s[0][0] - s[1][1] - s[2][2], s[0][1] + s[1][0], s[2][0] + s[0][2],
+      s[2][0] - s[0][2], s[0][1] + s[1][0], -s[0][0] + s[1][1] - s[2][2], s[1][2] + s[2][1],
+      s[0][1] - s[1][0], s[2][0] + s[0][2], s[1][2] + s[2][1], -s[0][0] - s[1][1] + s[2][2]};
+  std::vector<double> values;
+  std::vector<double> vectors;
+  EXPECT_TRUE(internal::SymmetricEigen(matrix, 4, values, vectors));
+  const double w = vectors[3];
+  const double qx = vectors[4 + 3];
+  const double qy = vectors[8 + 3];
+  const double qz = vectors[12 + 3];
+  const double r[3][3] = {
+      {w * w + qx * qx - qy * qy - qz * qz, 2.0 * (qx * qy - w * qz), 2.0 * (qx * qz + w * qy)},
+      {2.0 * (qx * qy + w * qz), w * w - qx * qx + qy * qy - qz * qz, 2.0 * (qy * qz - w * qx)},
+      {2.0 * (qx * qz - w * qy), 2.0 * (qy * qz + w * qx), w * w - qx * qx - qy * qy + qz * qz}};
+  double largest = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    std::array<double, 3> rotated{};
+    for (std::size_t a = 0; a < 3; ++a) {
+      for (std::size_t b = 0; b < 3; ++b) {
+        rotated[a] += r[a][b] * (x[3 * i + b] - xc[b]);
+      }
+    }
+    for (std::size_t a = 0; a < 3; ++a) {
+      largest = std::max(largest, std::abs(rotated[a] - (ref[3 * i + a] - rc[a])));
+    }
+  }
+  return largest;
+}
+
 TEST(Optimizer, ProfilesCarryTheDesignBars) {
   const Criteria loose = CriteriaFor(Profile::kLoose);
   EXPECT_DOUBLE_EQ(loose.maxForce, 2.5e-3);
@@ -593,6 +739,29 @@ TEST(Optimizer, MinimisesTheLennardJonesClusters) {
     RecordProperty("lj13_steps", std::to_string(result.trajectory.size() - 1));
     RecordProperty("lj13_surface_calls", std::to_string(result.surfaceCalls));
   }
+}
+
+TEST(Optimizer, MinimisesTheLennardJonesSevenInTricWithBonds) {
+  // M3: LJ7 in TRIC with an explicit bond list and no elements (the unit
+  // model), from the pentagonal-bipyramid start against the Newton reference.
+  const testing::LennardJonesCluster cluster = testing::LennardJonesCluster::Seven();
+  const NewtonReference reference = NewtonReferenceOf(cluster);
+  EXPECT_NEAR(reference.energy, -16.5053841680, 1e-9);
+  EXPECT_NEAR(reference.lambdaMin, 34.595, 1e-2);
+  ModelAdapter surface(cluster, cluster.Dimension());
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kTric;
+  options.bonds = ClusterBonds(cluster);
+  options.profile = Profile::kCustom;
+  options.custom = OracleProfile(reference.lambdaMin);
+  const OptimizationResult result =
+      Optimize(surface, cluster.Positions(), std::span<const int>(), options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_LE(std::abs(result.energy - reference.energy), 1e-10);
+  EXPECT_LE(KabschDistance(result.coordinates, reference.coordinates), 1e-8);
+  RecordProperty("lj7_tric_steps", std::to_string(result.trajectory.size() - 1));
+  RecordProperty("lj7_tric_surface_calls", std::to_string(result.surfaceCalls));
+  RecordProperty("lj7_tric_gradient_only", std::to_string(result.notes.gradientOnlySteps));
 }
 
 TEST(Optimizer, DiagnosesAWrongGradient) {

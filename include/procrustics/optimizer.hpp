@@ -101,7 +101,8 @@ enum class Invariance : std::uint8_t {
 /// \ingroup procrustics-optimizer
 enum class ModelHessianKind : std::uint8_t {
   kLindh = 0, ///< The Lindh 1995 model rows over the primitive set.
-  kUnit = 1, ///< Identity-like model: bond 0.5, angle 0.2, dihedral 0.1, others 0.05.
+  kUnit = 1, ///< The kind-free model: bond 0.5, angle and linear bend 0.2,
+             ///< dihedral 0.1, Cartesian and rigid-body coordinates 1.0.
 };
 
 /// The failure reason: the coarse Status class, a Reason and a stable id.
