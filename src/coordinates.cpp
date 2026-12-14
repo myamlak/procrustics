@@ -424,8 +424,9 @@ double RotationValueAndDerivative(const Primitive& primitive,
   const std::array<double, 16> coutsias = CoutsiasMatrix(correlation);
   std::vector<double> matrix(coutsias.begin(), coutsias.end());
   if (!internal::SymmetricEigen(matrix, 4, values, vectors)) {
-    // Non-finite geometry, refused by Metric and BackTransform beforehand:
-    // the defined response is a zero value and a zero derivative row.
+    // The eigensolver did not converge: in practice a non-finite geometry,
+    // refused by Metric and BackTransform beforehand. The defined response is
+    // a zero value and a zero derivative row.
     if (derivative != nullptr) {
       for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t a = 0; a < 3; ++a) {
@@ -527,7 +528,8 @@ void RotationSecondDerivative(const Primitive& primitive, std::span<const std::s
   const std::array<double, 16> coutsias = CoutsiasMatrix(correlation);
   std::vector<double> matrix(coutsias.begin(), coutsias.end());
   if (!internal::SymmetricEigen(matrix, 4, values, vectors)) {
-    // Non-finite geometry: out is already zero, the defined response.
+    // The eigensolver did not converge: in practice a non-finite geometry.
+    // out is already zero, the defined response.
     return;
   }
   std::array<double, 4> q{vectors[3], vectors[4 + 3], vectors[8 + 3], vectors[12 + 3]};

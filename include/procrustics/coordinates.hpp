@@ -196,8 +196,8 @@ class InternalCoordinates {
   /// form, and the Cartesian and translation coordinates are linear, so their
   /// second derivative is zero. The matrix feeds the K term of the
   /// initial-Hessian transform. A rotation primitive returns zero when the
-  /// 4x4 eigenproblem fails, which takes a non-finite geometry that the
-  /// solvers refuse beforehand.
+  /// 4x4 eigenproblem fails; in practice that takes a non-finite geometry,
+  /// which the solvers refuse beforehand.
   /// \param primitive The primitive index.
   /// \param coordinates 3N Cartesian coordinates in Bohr.
   /// \returns The 3N x 3N matrix.
