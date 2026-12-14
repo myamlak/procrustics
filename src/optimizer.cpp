@@ -961,6 +961,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                              ? HessianSource::kAnalytic
                              : (finiteDifference ? HessianSource::kFiniteDifference
                                                  : HessianSource::kModel);
+  const HessianSource startSource = source;
   if (internal) {
     if (startHessian.empty()) {
       hessian = options.modelHessian == ModelHessianKind::kUnit
@@ -1627,16 +1628,31 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     fingerprint = trialPoint.fingerprint;
     if (internal && internals.NeedsRebuild(coordinates)) {
       // The linear classification crossed its band: rebuild the set, and with
-      // it the Hessian, whose coordinates no longer exist.
+      // it the Hessian, whose coordinates no longer exist. A start Hessian
+      // keeps its role and is transformed again with the K term at the rebuilt
+      // geometry; without one the model Hessian is rebuilt.
       std::string rebuildMessage;
       CoordinateOptions coordinateOptions;
       coordinateOptions.tric = tric;
       if (InternalCoordinates::Create(atomicNumbers, coordinates, coordinateOptions, internals,
                                       rebuildMessage) == Status::kOk) {
-        hessian = options.modelHessian == ModelHessianKind::kUnit
-                      ? UnitModelHessian(internals)
-                      : ModelHessian(internals, atomicNumbers, coordinates);
-        source = HessianSource::kModel;
+        std::vector<double> rebuilt;
+        bool transformed = false;
+        if (!startHessian.empty()) {
+          std::string transformMessage;
+          transformed = InternalHessianFromCartesian(internals, coordinates, gradient,
+                                                     startHessian, rebuilt, transformMessage) ==
+                        Status::kOk;
+        }
+        if (transformed) {
+          source = startSource;
+        } else {
+          rebuilt = options.modelHessian == ModelHessianKind::kUnit
+                        ? UnitModelHessian(internals)
+                        : ModelHessian(internals, atomicNumbers, coordinates);
+          source = HessianSource::kModel;
+        }
+        hessian = std::move(rebuilt);
         ++result.notes.coordinateRebuilds;
       }
     }

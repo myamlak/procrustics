@@ -5,7 +5,8 @@ The TRIC rotation coordinate is the exponential map of the best-fit quaternion
 (Coutsias, Seok & Dill 2004), implemented clean-room in
 procrustics/src/coordinates.cpp. This generator produces the reference values
 and first and second derivatives from geomeTRIC 1.1.1 - a development-time
-oracle only, BSD-3, never vendored - and writes them as a C++ translation unit
+oracle only, never vendored; its licence is in THIRD_PARTY_NOTICES.md - and
+writes them as a C++ translation unit
 and header for the test suite's gates T2 (value and first derivative, 1e-13)
 and T3 (second derivative, 1e-9).
 

@@ -170,6 +170,35 @@ class LinearBendingSurface final : public Surface {
     return energy + kBendForce * (1.0 + cosine);
   }
 
+  /// A central-difference Cartesian Hessian of Energy at x, symmetric by
+  /// construction, for the caller-supplied initial-Hessian path.
+  static std::vector<double> Hessian(std::span<const double> x) {
+    constexpr double kH = 1e-4;
+    std::vector<double> h(81, 0.0);
+    const auto displaced = [&x](std::size_t i, double di, std::size_t j, double dj) {
+      std::vector<double> point(x.begin(), x.end());
+      point[i] += di;
+      point[j] += dj;
+      return Energy(point);
+    };
+    const double e0 = Energy(x);
+    for (std::size_t i = 0; i < 9; ++i) {
+      std::vector<double> p(x.begin(), x.end());
+      std::vector<double> m(x.begin(), x.end());
+      p[i] += kH;
+      m[i] -= kH;
+      h[i * 9 + i] = (Energy(p) - 2.0 * e0 + Energy(m)) / (kH * kH);
+      for (std::size_t j = i + 1; j < 9; ++j) {
+        const double value = (displaced(i, kH, j, kH) - displaced(i, kH, j, -kH) -
+                              displaced(i, -kH, j, kH) + displaced(i, -kH, j, -kH)) /
+                             (4.0 * kH * kH);
+        h[i * 9 + j] = value;
+        h[j * 9 + i] = value;
+      }
+    }
+    return h;
+  }
+
   Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
                   std::string& message) override {
     point = SurfacePoint{};
@@ -688,6 +717,40 @@ TEST(Optimizer, RebuildsTheCoordinateSetAtALinearMinimum) {
   EXPECT_EQ(result.notes.coordinateRebuilds, 1U);
   EXPECT_LE(std::abs(result.energy), 1e-10);
   RecordProperty("rebuild_linear_minimum_steps", std::to_string(result.trajectory.size() - 1));
+}
+
+TEST(Optimizer, RebuildKeepsTheCallerHessian) {
+  // The same rebuild with a caller-supplied Cartesian Hessian: the Hessian is
+  // transformed again with the K term at the rebuilt geometry and keeps its
+  // analytic provenance instead of being replaced by the model Hessian.
+  LinearBendingSurface surface;
+  const std::vector<int> atomicNumbers = {8, 6, 8};
+  constexpr double kPi = 3.14159265358979323846;
+  const double beta = 85.0 * kPi / 180.0;
+  const std::vector<double> start = {-LinearBendingSurface::kBondLength * std::sin(beta),
+                                     LinearBendingSurface::kBondLength * std::cos(beta),
+                                     0.0,
+                                     0.0,
+                                     0.0,
+                                     0.0,
+                                     LinearBendingSurface::kBondLength * std::sin(beta),
+                                     LinearBendingSurface::kBondLength * std::cos(beta),
+                                     0.0};
+  OptimizerOptions options;
+  options.initialHessian = LinearBendingSurface::Hessian(start);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_GE(result.notes.coordinateRebuilds, 1U);
+  EXPECT_LE(std::abs(result.energy), 1e-10);
+  ASSERT_GE(result.trajectory.size(), 2U);
+  EXPECT_EQ(result.trajectory.front().hessianSource, HessianSource::kAnalytic);
+  bool reTransformed = false;
+  for (std::size_t i = 1; i < result.trajectory.size(); ++i) {
+    if (result.trajectory[i].hessianSource == HessianSource::kAnalytic) {
+      reTransformed = true;
+    }
+  }
+  EXPECT_TRUE(reTransformed);
 }
 
 TEST(Optimizer, MinimisesInTricCoordinates) {

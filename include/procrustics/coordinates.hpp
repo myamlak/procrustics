@@ -165,7 +165,10 @@ class InternalCoordinates {
   ///
   /// The exponential map is smooth near identity, so the optimiser resets the
   /// reference at the start of every step; the coordinate is then well defined
-  /// throughout the step that uses it.
+  /// throughout the step that uses it. Because the reference moves with every
+  /// accepted geometry, the chart changes from step to step: a curvature pair
+  /// is formed in the chart of the step that produced it, and the updated
+  /// Hessian carries over to the next chart by that approximation.
   /// \param coordinates 3N Cartesian coordinates in Bohr.
   void RefreshReferences(std::span<const double> coordinates);
 
@@ -187,10 +190,14 @@ class InternalCoordinates {
   /// 3N x 3N matrix of d2q_r / dx_ia dx_jb, row-major over the caller's
   /// atom-major order.
   ///
-  /// Only the rotation and linear-axis kinds are carried so far; every other
-  /// kind returns zero, and the K term of the initial-Hessian transform is
-  /// not switched on before the remaining kinds land and the Richardson
-  /// gate covers them.
+  /// Every kind is carried: a valence kind evaluates its value expression in
+  /// second-order dual numbers, a rotation differentiates the 4x4 Coutsias
+  /// eigenproblem to second order, a linear axis coordinate has its closed
+  /// form, and the Cartesian and translation coordinates are linear, so their
+  /// second derivative is zero. The matrix feeds the K term of the
+  /// initial-Hessian transform. A rotation primitive returns zero when the
+  /// 4x4 eigenproblem fails, which takes a non-finite geometry that the
+  /// solvers refuse beforehand.
   /// \param primitive The primitive index.
   /// \param coordinates 3N Cartesian coordinates in Bohr.
   /// \returns The 3N x 3N matrix.

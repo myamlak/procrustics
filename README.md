@@ -53,4 +53,6 @@ follow before the releases the host program consumes.
 
 ## Licence
 
-BSD-3-Clause — see [LICENSE](LICENSE).
+BSD-3-Clause — see [LICENSE](LICENSE). The rotation oracle tables in the test
+suite are generated with geomeTRIC — see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
