@@ -138,6 +138,65 @@ class UnconvergedHessianSurface final : public Surface {
   Surface& inner_;
 };
 
+/// A CO2-like force field: two harmonic C-O bonds and a bending term with its
+/// minimum at the linear geometry, E = k_theta (1 + cos angle). The gradient
+/// is a central difference of that energy, independent of the library's B.
+class LinearBendingSurface final : public Surface {
+ public:
+  static constexpr double kBondLength = 2.2;  // Bohr
+  static constexpr double kBondForce = 1.0;
+  static constexpr double kBendForce = 1.0;
+
+  static double Energy(std::span<const double> x) {
+    // Atom order O, C, O: the carbon is the centre.
+    const std::array<double, 3> carbon{x[3], x[4], x[5]};
+    constexpr std::array<std::size_t, 2> arms{0, 2};
+    double energy = 0.0;
+    std::array<double, 3> unit[2]{};
+    for (std::size_t arm = 0; arm < 2; ++arm) {
+      std::array<double, 3> d{};
+      for (std::size_t k = 0; k < 3; ++k) {
+        d[k] = x[3 * arms[arm] + k] - carbon[k];
+      }
+      const double r = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+      const double stretch = r - kBondLength;
+      energy += 0.5 * kBondForce * stretch * stretch;
+      for (std::size_t k = 0; k < 3; ++k) {
+        unit[arm][k] = d[k] / r;
+      }
+    }
+    const double cosine = unit[0][0] * unit[1][0] + unit[0][1] * unit[1][1] +
+                          unit[0][2] * unit[1][2];
+    return energy + kBendForce * (1.0 + cosine);
+  }
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    point = SurfacePoint{};
+    message.clear();
+    if (coordinates.size() != 9) {
+      message = "the surface takes three atoms";
+      return Status::kInvalidArgument;
+    }
+    point.energy = Energy(coordinates);
+    point.converged = true;
+    point.fulfilled = Request::kEnergy;
+    if (HasRequest(request, Request::kGradient)) {
+      point.gradient.assign(9, 0.0);
+      constexpr double kH = 1e-6;
+      for (std::size_t k = 0; k < 9; ++k) {
+        std::vector<double> plus(coordinates.begin(), coordinates.end());
+        std::vector<double> minus(coordinates.begin(), coordinates.end());
+        plus[k] += kH;
+        minus[k] -= kH;
+        point.gradient[k] = (Energy(plus) - Energy(minus)) / (2.0 * kH);
+      }
+      point.fulfilled = point.fulfilled | Request::kGradient;
+    }
+    return Status::kOk;
+  }
+};
+
 /// A Surface whose energy is not finite: numbers the optimiser must refuse
 /// rather than use.
 class NonFiniteSurface final : public Surface {
@@ -604,6 +663,31 @@ TEST(Optimizer, AnUnconvergedTrialIsRejectedAndRetried) {
   EXPECT_EQ(result.reason, Reason::kSurfaceNotConverged);
   EXPECT_GE(surface.calls, 4U);  // the start plus three retries
   EXPECT_GE(result.notes.rejectedSteps, 3U);
+}
+
+TEST(Optimizer, RebuildsTheCoordinateSetAtALinearMinimum) {
+  // R3: a CO2-like force field whose minimum is linear, from a 170-degree
+  // start. The bent classification rebuilds once the angle passes 176
+  // degrees, the rebuilt set gets the model Hessian, and the run reaches the
+  // linear minimum.
+  LinearBendingSurface surface;
+  const std::vector<int> atomicNumbers = {8, 6, 8};
+  constexpr double kPi = 3.14159265358979323846;
+  const double beta = 85.0 * kPi / 180.0;  // angle O-C-O = 2 beta = 170 degrees
+  const std::vector<double> start = {-LinearBendingSurface::kBondLength * std::sin(beta),
+                                     LinearBendingSurface::kBondLength * std::cos(beta),
+                                     0.0,
+                                     0.0,
+                                     0.0,
+                                     0.0,
+                                     LinearBendingSurface::kBondLength * std::sin(beta),
+                                     LinearBendingSurface::kBondLength * std::cos(beta),
+                                     0.0};
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, OptimizerOptions{});
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_EQ(result.notes.coordinateRebuilds, 1U);
+  EXPECT_LE(std::abs(result.energy), 1e-10);
+  RecordProperty("rebuild_linear_minimum_steps", std::to_string(result.trajectory.size() - 1));
 }
 
 TEST(Optimizer, MinimisesInTricCoordinates) {
