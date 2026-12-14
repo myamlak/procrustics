@@ -139,8 +139,8 @@ class UnconvergedHessianSurface final : public Surface {
 };
 
 /// A CO2-like force field: two harmonic C-O bonds and a bending term with its
-/// minimum at the linear geometry, E = k_theta (1 + cos angle). The gradient
-/// is a central difference of that energy, independent of the library's B.
+/// minimum at the linear geometry, E = k_theta (1 + cos angle), with the
+/// analytic gradient.
 class LinearBendingSurface final : public Surface {
  public:
   static constexpr double kBondLength = 2.2;  // Bohr
@@ -170,33 +170,67 @@ class LinearBendingSurface final : public Surface {
     return energy + kBendForce * (1.0 + cosine);
   }
 
-  /// A central-difference Cartesian Hessian of Energy at x, symmetric by
-  /// construction, for the caller-supplied initial-Hessian path.
-  static std::vector<double> Hessian(std::span<const double> x) {
-    constexpr double kH = 1e-4;
-    std::vector<double> h(81, 0.0);
-    const auto displaced = [&x](std::size_t i, double di, std::size_t j, double dj) {
-      std::vector<double> point(x.begin(), x.end());
-      point[i] += di;
-      point[j] += dj;
-      return Energy(point);
-    };
-    const double e0 = Energy(x);
-    for (std::size_t i = 0; i < 9; ++i) {
-      std::vector<double> p(x.begin(), x.end());
-      std::vector<double> m(x.begin(), x.end());
-      p[i] += kH;
-      m[i] -= kH;
-      h[i * 9 + i] = (Energy(p) - 2.0 * e0 + Energy(m)) / (kH * kH);
-      for (std::size_t j = i + 1; j < 9; ++j) {
-        const double value = (displaced(i, kH, j, kH) - displaced(i, kH, j, -kH) -
-                              displaced(i, -kH, j, kH) + displaced(i, -kH, j, -kH)) /
-                             (4.0 * kH * kH);
-        h[i * 9 + j] = value;
-        h[j * 9 + i] = value;
+  /// The analytic gradient: the two bonds and the angle at the carbon, with
+  /// the Bakken-Helgaker angle derivative.
+  static std::vector<double> Gradient(std::span<const double> x) {
+    constexpr std::array<std::size_t, 2> arms{0, 2};
+    std::vector<double> gradient(9, 0.0);
+    const std::array<double, 3> carbon{x[3], x[4], x[5]};
+    std::array<std::array<double, 3>, 2> unit{};
+    std::array<double, 2> length{};
+    for (std::size_t arm = 0; arm < 2; ++arm) {
+      std::array<double, 3> d{};
+      for (std::size_t k = 0; k < 3; ++k) {
+        d[k] = x[3 * arms[arm] + k] - carbon[k];
+      }
+      const double r = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+      length[arm] = r;
+      for (std::size_t k = 0; k < 3; ++k) {
+        unit[arm][k] = d[k] / r;
+      }
+      const double force = kBondForce * (r - kBondLength);
+      for (std::size_t k = 0; k < 3; ++k) {
+        gradient[3 * arms[arm] + k] += force * unit[arm][k];
+        gradient[3 + k] -= force * unit[arm][k];
       }
     }
-    return h;
+    const double cosine = unit[0][0] * unit[1][0] + unit[0][1] * unit[1][1] +
+                          unit[0][2] * unit[1][2];
+    const double sine = std::sqrt(std::max(1.0 - cosine * cosine, 1e-30));
+    const double weight = -kBendForce * sine;  // dE/dtheta for k (1 + cos theta)
+    for (std::size_t k = 0; k < 3; ++k) {
+      const double du = (cosine * unit[0][k] - unit[1][k]) / (length[0] * sine);
+      const double dv = (cosine * unit[1][k] - unit[0][k]) / (length[1] * sine);
+      gradient[k] += weight * du;
+      gradient[6 + k] += weight * dv;
+      gradient[3 + k] -= weight * (du + dv);
+    }
+    return gradient;
+  }
+
+  /// A central-difference Cartesian Hessian of the analytic gradient at x
+  /// (step 1e-5, symmetrised), for the caller-supplied initial-Hessian path.
+  static std::vector<double> Hessian(std::span<const double> x) {
+    constexpr double kH = 1e-5;
+    std::vector<double> h(81, 0.0);
+    for (std::size_t c = 0; c < 9; ++c) {
+      std::vector<double> plus(x.begin(), x.end());
+      std::vector<double> minus(x.begin(), x.end());
+      plus[c] += kH;
+      minus[c] -= kH;
+      const std::vector<double> gp = Gradient(plus);
+      const std::vector<double> gm = Gradient(minus);
+      for (std::size_t r = 0; r < 9; ++r) {
+        h[r * 9 + c] = (gp[r] - gm[r]) / (2.0 * kH);
+      }
+    }
+    std::vector<double> symmetric(81, 0.0);
+    for (std::size_t r = 0; r < 9; ++r) {
+      for (std::size_t c = 0; c < 9; ++c) {
+        symmetric[r * 9 + c] = 0.5 * (h[r * 9 + c] + h[c * 9 + r]);
+      }
+    }
+    return symmetric;
   }
 
   Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
@@ -211,15 +245,7 @@ class LinearBendingSurface final : public Surface {
     point.converged = true;
     point.fulfilled = Request::kEnergy;
     if (HasRequest(request, Request::kGradient)) {
-      point.gradient.assign(9, 0.0);
-      constexpr double kH = 1e-6;
-      for (std::size_t k = 0; k < 9; ++k) {
-        std::vector<double> plus(coordinates.begin(), coordinates.end());
-        std::vector<double> minus(coordinates.begin(), coordinates.end());
-        plus[k] += kH;
-        minus[k] -= kH;
-        point.gradient[k] = (Energy(plus) - Energy(minus)) / (2.0 * kH);
-      }
+      point.gradient = Gradient(coordinates);
       point.fulfilled = point.fulfilled | Request::kGradient;
     }
     return Status::kOk;
