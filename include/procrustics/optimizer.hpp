@@ -188,7 +188,8 @@ inline constexpr std::uint32_t kReasonTableVersion = 1;
 struct DirectionalTest {
   double analytic = 0.0; ///< g . p, Eh/Bohr.
   double centralDifference = 0.0; ///< The central difference of the energy along p, Eh/Bohr.
-  double step = 1e-3; ///< The displacement used, Bohr.
+  double step = 1e-3; ///< The displacement of the deciding stencil, Bohr: 1e-3, or 1e-4
+                      ///< when the coarser stencil's truncation was too large to judge.
   bool consistent = false; ///< Whether the two agree.
 };
 

@@ -726,37 +726,69 @@ TEST(Optimizer, MinimisesTheMorseTriatomicFromAnAnalyticHessian) {
   RecordProperty("morse_analytic_steps", std::to_string(result.trajectory.size() - 1));
 }
 
-TEST(Optimizer, MinimisesTheLennardJonesClusters) {
+TEST(Optimizer, MinimisesTheLennardJonesClustersFromTheExactHessian) {
+  // M3c: LJ7 and LJ13 in Cartesian coordinates from the oracle's exact start
+  // Hessian, at the oracle profile; the relative BFGS skip test keeps every
+  // curvature pair (no skipped updates).
   {
     const testing::LennardJonesCluster cluster = testing::LennardJonesCluster::Seven();
+    const NewtonReference reference = NewtonReferenceOf(cluster);
     ModelAdapter surface(cluster, cluster.Dimension());
     const std::vector<int> atomicNumbers(cluster.AtomCount(), 6);
     OptimizerOptions options;
     options.coordinates = Coordinates::kCartesian;
-    options.maxIterations = 2000;
+    options.profile = Profile::kCustom;
+    options.custom = OracleProfile(reference.lambdaMin);
     options.initialHessian = StartHessian(surface, cluster.Positions());
     const OptimizationResult result =
         Optimize(surface, cluster.Positions(), atomicNumbers, options);
     ASSERT_EQ(result.status, Status::kOk) << result.message;
-    EXPECT_NEAR(result.energy, -16.505384, 1e-5);
-    RecordProperty("lj7_steps", std::to_string(result.trajectory.size() - 1));
-    RecordProperty("lj7_surface_calls", std::to_string(result.surfaceCalls));
+    EXPECT_LE(std::abs(result.energy - reference.energy), 1e-10);
+    EXPECT_LE(KabschDistance(result.coordinates, reference.coordinates), 1e-8);
+    EXPECT_EQ(result.notes.skippedUpdates, 0U);
+    RecordProperty("lj7_exact_steps", std::to_string(result.trajectory.size() - 1));
+    RecordProperty("lj7_exact_surface_calls", std::to_string(result.surfaceCalls));
   }
   {
     const testing::LennardJonesCluster cluster = testing::LennardJonesCluster::Thirteen();
+    const NewtonReference reference = NewtonReferenceOf(cluster);
     ModelAdapter surface(cluster, cluster.Dimension());
     const std::vector<int> atomicNumbers(cluster.AtomCount(), 6);
     OptimizerOptions options;
     options.coordinates = Coordinates::kCartesian;
-    options.maxIterations = 2000;
+    options.profile = Profile::kCustom;
+    options.custom = OracleProfile(reference.lambdaMin);
     options.initialHessian = StartHessian(surface, cluster.Positions());
     const OptimizationResult result =
         Optimize(surface, cluster.Positions(), atomicNumbers, options);
     ASSERT_EQ(result.status, Status::kOk) << result.message;
-    EXPECT_NEAR(result.energy, -44.326801, 1e-5);
-    RecordProperty("lj13_steps", std::to_string(result.trajectory.size() - 1));
-    RecordProperty("lj13_surface_calls", std::to_string(result.surfaceCalls));
+    EXPECT_LE(std::abs(result.energy - reference.energy), 1e-10);
+    EXPECT_LE(KabschDistance(result.coordinates, reference.coordinates), 1e-8);
+    EXPECT_EQ(result.notes.skippedUpdates, 0U);
+    RecordProperty("lj13_exact_steps", std::to_string(result.trajectory.size() - 1));
+    RecordProperty("lj13_exact_surface_calls", std::to_string(result.surfaceCalls));
   }
+}
+
+TEST(Optimizer, MinimisesTheLennardJonesSevenInRedundantInternals) {
+  // M3b: LJ7 in redundant internal coordinates with the explicit bond list
+  // and the unit model; the redundant set spans 3N - 6 = 15.
+  const testing::LennardJonesCluster cluster = testing::LennardJonesCluster::Seven();
+  const NewtonReference reference = NewtonReferenceOf(cluster);
+  ModelAdapter surface(cluster, cluster.Dimension());
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kRedundantInternal;
+  options.bonds = ClusterBonds(cluster);
+  options.profile = Profile::kCustom;
+  options.custom = OracleProfile(reference.lambdaMin);
+  const OptimizationResult result =
+      Optimize(surface, cluster.Positions(), std::span<const int>(), options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_EQ(result.trajectory.front().rank, 15U);
+  EXPECT_LE(std::abs(result.energy - reference.energy), 1e-10);
+  EXPECT_LE(KabschDistance(result.coordinates, reference.coordinates), 1e-8);
+  RecordProperty("lj7_redundant_steps", std::to_string(result.trajectory.size() - 1));
+  RecordProperty("lj7_redundant_surface_calls", std::to_string(result.surfaceCalls));
 }
 
 TEST(Optimizer, MinimisesTheLennardJonesSevenInTricWithBonds) {
@@ -775,6 +807,7 @@ TEST(Optimizer, MinimisesTheLennardJonesSevenInTricWithBonds) {
   const OptimizationResult result =
       Optimize(surface, cluster.Positions(), std::span<const int>(), options);
   ASSERT_EQ(result.status, Status::kOk) << result.message;
+  EXPECT_EQ(result.trajectory.front().rank, 21U);
   EXPECT_LE(std::abs(result.energy - reference.energy), 1e-10);
   EXPECT_LE(KabschDistance(result.coordinates, reference.coordinates), 1e-8);
   RecordProperty("lj7_tric_steps", std::to_string(result.trajectory.size() - 1));
@@ -925,6 +958,10 @@ TEST(Optimizer, MinimisesTheMorseTriatomicInEverySystem) {
     options.custom = OracleProfile(0.1);
     const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
     ASSERT_EQ(result.status, Status::kOk) << names[k] << ": " << result.message;
+    // The recorded rank: the Cartesian step has no metric, the redundant path
+    // three (2 bonds, 1 angle) and TRIC the full 3N = 9.
+    const std::uint32_t expectedRank[] = {0, 3, 9};
+    EXPECT_EQ(result.trajectory.front().rank, expectedRank[k]);
     EXPECT_LE(std::abs(result.energy - morse.MinimumEnergy()), 1e-12);
     EXPECT_LE(KabschDistance(result.coordinates, exact), 1e-8);
     RecordProperty(std::string("morse_") + names[k] + "_steps",
@@ -1050,6 +1087,54 @@ TEST(Optimizer, RefusesGeometricConstraintsAndConstraintsOffLbfgs) {
   invalid.constraints = {outside};
   const OptimizationResult refusedInvalid = Optimize(water, start, waterAtoms, invalid);
   EXPECT_EQ(refusedInvalid.reason, Reason::kInvalidInput);
+}
+
+TEST(Optimizer, CartesianFromAUnitHessianCollapsesAtTheTrustFloorOnLennardJones) {
+  // The recorded floor limitation: Cartesian RFO from a unit start Hessian on
+  // the reduced-unit clusters collapses at the trust floor because their
+  // curvatures are near 400 against the floor's assumed ~0.5. The collapse is
+  // diagnosed as trust-collapse: the gradient is consistent (on a
+  // reduced-unit surface the directional check confirms at h = 1e-4 when the
+  // coarse h = 1e-3 stencil is truncated).
+  const testing::LennardJonesCluster clusters[] = {testing::LennardJonesCluster::Seven(),
+                                                   testing::LennardJonesCluster::Thirteen()};
+  const char* names[] = {"lj7", "lj13"};
+  for (std::size_t k = 0; k < 2; ++k) {
+    const testing::LennardJonesCluster& cluster = clusters[k];
+    const NewtonReference reference = NewtonReferenceOf(cluster);
+    ModelAdapter surface(cluster, cluster.Dimension());
+    const std::vector<int> atomicNumbers(cluster.AtomCount(), 6);
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kCartesian;
+    options.profile = Profile::kCustom;
+    options.custom = OracleProfile(reference.lambdaMin);
+    options.initialHessian.assign(cluster.Dimension() * cluster.Dimension(), 0.0);
+    for (std::size_t i = 0; i < cluster.Dimension(); ++i) {
+      options.initialHessian[i * cluster.Dimension() + i] = 1.0;
+    }
+    const OptimizationResult result =
+        Optimize(surface, cluster.Positions(), atomicNumbers, options);
+    EXPECT_EQ(result.status, Status::kNotConverged) << names[k];
+    EXPECT_EQ(result.reason, Reason::kTrustCollapse) << names[k];
+    EXPECT_TRUE(result.directional.consistent) << names[k];
+    EXPECT_GT(result.notes.rejectedSteps, 0U) << names[k];
+    if (k == 1) {
+      // LJ13 collapsed too close to the minimum for the h = 1e-3 stencil to
+      // judge (its truncation exceeds the gradient's directional derivative);
+      // the h = 1e-4 confirmation decides.
+      EXPECT_EQ(result.directional.step, 1e-4);
+    }
+    const double distance = KabschDistance(result.coordinates, reference.coordinates);
+    RecordProperty(std::string(names[k]) + "_unit_hessian_distance", std::to_string(distance));
+    RecordProperty(std::string(names[k]) + "_unit_hessian_steps",
+                   std::to_string(result.trajectory.size() - 1));
+    RecordProperty(std::string(names[k]) + "_unit_hessian_directional_step",
+                   std::to_string(result.directional.step));
+    RecordProperty(std::string(names[k]) + "_unit_hessian_analytic",
+                   std::to_string(result.directional.analytic));
+    RecordProperty(std::string(names[k]) + "_unit_hessian_central",
+                   std::to_string(result.directional.centralDifference));
+  }
 }
 
 TEST(Optimizer, DiagnosesAWrongGradient) {

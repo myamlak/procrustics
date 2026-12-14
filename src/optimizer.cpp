@@ -657,9 +657,46 @@ bool Converged(const Measurements& measurements, const Criteria& criteria, bool 
   return stepPass || measurements.maxForce < criteria.maxForce / 100.0;
 }
 
+/// The central-difference comparison at one displacement: the finite
+/// difference of the energy along \p direction and whether it agrees with the
+/// gradient's directional derivative. False (and the numbers left alone) when
+/// an energy evaluation fails.
+bool DirectionalAgreement(Surface& surface, std::span<const double> coordinates,
+                          std::span<const double> gradient, std::span<const double> direction,
+                          double h, std::size_t& surfaceCalls, double& analytic,
+                          double& finiteDifference) {
+  std::vector<double> plus(coordinates.begin(), coordinates.end());
+  std::vector<double> minus(coordinates.begin(), coordinates.end());
+  for (std::size_t i = 0; i < plus.size(); ++i) {
+    plus[i] += h * direction[i];
+    minus[i] -= h * direction[i];
+  }
+  std::string text;
+  SurfacePoint pointPlus;
+  SurfacePoint pointMinus;
+  ++surfaceCalls;
+  if (surface.Evaluate(plus, Request::kEnergy, pointPlus, text) != Status::kOk) {
+    return false;
+  }
+  ++surfaceCalls;
+  if (surface.Evaluate(minus, Request::kEnergy, pointMinus, text) != Status::kOk) {
+    return false;
+  }
+  finiteDifference = (pointPlus.energy - pointMinus.energy) / (2.0 * h);
+  analytic = Dot(gradient, direction);
+  return (finiteDifference == 0.0 && analytic == 0.0) ||
+         (std::signbit(finiteDifference) == std::signbit(analytic) &&
+          std::abs(finiteDifference - analytic) <= 0.05 * std::abs(finiteDifference) + 1e-6);
+}
+
 /// Whether the surface's gradient agrees with a central difference of its
-/// energy along a step. Two energy evaluations, spent only on the failure
-/// path; an evaluation that cannot be made counts as consistent.
+/// energy along a step. Two energy evaluations at h = 1e-3, spent only on the
+/// failure path; when that stencil disagrees, the comparison is confirmed at
+/// h = 1e-4, because the truncation error of a central difference falls with
+/// h squared and the reduced-unit surfaces carry curvatures in the hundreds.
+/// The reported numbers are those of the test that decided: the h = 1e-3
+/// stencil when it agrees or when both disagree, the h = 1e-4 stencil when
+/// only it agrees. An evaluation that cannot be made counts as consistent.
 bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
                       std::span<const double> gradient, std::span<const double> step,
                       std::size_t& surfaceCalls, DirectionalTest& directional,
@@ -672,33 +709,25 @@ bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
   for (double& value : direction) {
     value /= norm;
   }
-  constexpr double kStep = 1e-3;
-  std::vector<double> plus(coordinates.begin(), coordinates.end());
-  std::vector<double> minus(coordinates.begin(), coordinates.end());
-  for (std::size_t i = 0; i < plus.size(); ++i) {
-    plus[i] += kStep * direction[i];
-    minus[i] -= kStep * direction[i];
+  double analytic = 0.0;
+  double finiteDifference = 0.0;
+  double stepUsed = 1e-3;
+  bool consistent = DirectionalAgreement(surface, coordinates, gradient, direction, 1e-3,
+                                         surfaceCalls, analytic, finiteDifference);
+  if (!consistent) {
+    double refinedAnalytic = 0.0;
+    double refinedDifference = 0.0;
+    if (DirectionalAgreement(surface, coordinates, gradient, direction, 1e-4, surfaceCalls,
+                             refinedAnalytic, refinedDifference)) {
+      consistent = true;
+      analytic = refinedAnalytic;
+      finiteDifference = refinedDifference;
+      stepUsed = 1e-4;
+    }
   }
-  std::string text;
-  SurfacePoint pointPlus;
-  SurfacePoint pointMinus;
-  ++surfaceCalls;
-  if (surface.Evaluate(plus, Request::kEnergy, pointPlus, text) != Status::kOk) {
-    return true;
-  }
-  ++surfaceCalls;
-  if (surface.Evaluate(minus, Request::kEnergy, pointMinus, text) != Status::kOk) {
-    return true;
-  }
-  const double finiteDifference = (pointPlus.energy - pointMinus.energy) / (2.0 * kStep);
-  const double analytic = Dot(gradient, direction);
-  const bool consistent =
-      (finiteDifference == 0.0 && analytic == 0.0) ||
-      (std::signbit(finiteDifference) == std::signbit(analytic) &&
-       std::abs(finiteDifference - analytic) <= 0.05 * std::abs(finiteDifference) + 1e-6);
   directional.analytic = analytic;
   directional.centralDifference = finiteDifference;
-  directional.step = kStep;
+  directional.step = stepUsed;
   directional.consistent = consistent;
   if (!consistent) {
     message = "the gradient disagrees with a central difference of the energy along the step: "
@@ -1632,36 +1661,39 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       // coordinate stays near identity, where the exponential map is smooth.
       internals.RefreshReferences(coordinates);
     }
+    // The metric at the current geometry: the step basis, its rank (recorded
+    // on the row) and, for a saddle search, the Hessian's decomposition
+    // before the convergence test, whose negative count is part of the test
+    // and whose followed mode is chosen by overlap with the previous step's.
+    InternalMetric metric;
+    bool haveMetric = false;
+    if (internal) {
+      std::string metricMessage;
+      const Status metricStatus = internals.Metric(coordinates, metric, metricMessage);
+      if (metricStatus != Status::kOk) {
+        result.reason = metricStatus == Status::kInvalidArgument
+                            ? Reason::kInvalidInput
+                            : Reason::kEigenFailure;
+        result.status = StatusOf(result.reason);
+        result.message = metricMessage;
+        result.coordinates = coordinates;
+        result.energy = energy;
+        result.gradient = gradient;
+        return result;
+      }
+      haveMetric = true;
+    }
     std::vector<double> projectedGradient(gradient.begin(), gradient.end());
     if (projectRigid) {
       const RigidProjector projector(coordinates);
       projector.Project(projectedGradient);
     }
     const Measurements measurements = Measure(projectedGradient, iteration > 0, previousStep);
-    // A saddle search decomposes the model Hessian before the convergence
-    // test: the negative count is part of the test and the followed mode is
-    // chosen by overlap with the previous step's.
     std::optional<HessianEigen> saddleEigen;
     std::size_t followedIndex = 0;
-    InternalMetric saddleMetric;
-    bool haveSaddleMetric = false;
     if (saddle) {
       if (internal) {
-        std::string metricMessage;
-        const Status metricStatus = internals.Metric(coordinates, saddleMetric, metricMessage);
-        if (metricStatus != Status::kOk) {
-          result.reason = metricStatus == Status::kInvalidArgument
-                              ? Reason::kInvalidInput
-                              : Reason::kEigenFailure;
-          result.status = StatusOf(result.reason);
-          result.message = metricMessage;
-          result.coordinates = coordinates;
-          result.energy = energy;
-          result.gradient = gradient;
-          return result;
-        }
-        haveSaddleMetric = true;
-        saddleEigen = Decompose(buildDelocalisedHessian(saddleMetric), saddleMetric.activeCount);
+        saddleEigen = Decompose(buildDelocalisedHessian(metric), metric.activeCount);
       } else {
         saddleEigen =
             Decompose(projectRigid ? cartesianStepHessian() : hessian, dimension);
@@ -1675,8 +1707,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         result.gradient = gradient;
         return result;
       }
-      followedIndex =
-          chooseFollowedMode(*saddleEigen, haveSaddleMetric ? &saddleMetric : nullptr);
+      followedIndex = chooseFollowedMode(*saddleEigen, haveMetric ? &metric : nullptr);
     }
     StepRecord row;
     row.energy = energy;
@@ -1688,6 +1719,9 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     row.actual = previousEnergyChange;
     row.fingerprint = fingerprint;
     row.hessianSource = source;
+    if (haveMetric) {
+      row.rank = static_cast<std::uint32_t>(metric.activeCount);
+    }
     if (saddle) {
       row.negativeEigenvalues = saddleEigen ? saddleEigen->negative : 0;
       row.followedMode = followedIndex;
@@ -1846,20 +1880,6 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     std::size_t negative = 0;
     BackTransformReport backTransform;
     if (internal) {
-      InternalMetric metric;
-      std::string metricMessage;
-      const Status metricStatus = internals.Metric(coordinates, metric, metricMessage);
-      if (metricStatus != Status::kOk) {
-        result.reason = metricStatus == Status::kInvalidArgument
-                            ? Reason::kInvalidInput
-                            : Reason::kEigenFailure;
-        result.status = StatusOf(result.reason);
-        result.message = metricMessage;
-        result.coordinates = coordinates;
-        result.energy = energy;
-        result.gradient = gradient;
-        return result;
-      }
       const std::size_t n = internals.PrimitiveCount();
       const std::size_t active = metric.activeCount;
       const std::vector<double> internalGradient =
