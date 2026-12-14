@@ -264,6 +264,35 @@ std::vector<Geometry> Geometries() {
   return geometries;
 }
 
+TEST(TricCoordinates, TheRedundantRankIsThreeNMinusSixOrFive) {
+  // C5's redundant half: the redundant set spans the internal space, 3N - 6
+  // for a non-linear molecule and 3N - 5 for the linear one.
+  struct Expected {
+    const char* name;
+    std::size_t rank;
+  };
+  const std::vector<Expected> expected = {
+      {"water", 3}, {"benzene", 30}, {"hcn", 4}, {"water dimer", 12}};
+  std::size_t index = 0;
+  for (const Geometry& geometry : Geometries()) {
+    if (index >= expected.size()) {
+      break;
+    }
+    if (geometry.name != expected[index].name) {
+      continue;
+    }
+    InternalCoordinates internals;
+    std::string message;
+    ASSERT_EQ(InternalCoordinates::Create(geometry.atomicNumbers, geometry.coordinates, internals,
+                                          message),
+              Status::kOk)
+        << message;
+    EXPECT_EQ(Rank(internals, geometry.coordinates), expected[index].rank) << geometry.name;
+    ++index;
+  }
+  EXPECT_EQ(index, expected.size());
+}
+
 TEST(TricCoordinates, TheBackTransformationReachesTheTarget) {
   // C4/T6: 20 random 0.1-norm steps per system. The rotation reference is
   // reset to the step's start geometry first, as the optimiser does.
