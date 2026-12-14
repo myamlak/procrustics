@@ -108,6 +108,8 @@ if (PROCRUSTICS_BUILD_TESTS)
         tests/coordinates_test.cpp
         tests/coordinates_tric_test.cpp
         tests/finite_difference_test.cpp
+        tests/force_fields.cpp
+        tests/force_fields_test.cpp
         tests/model_surfaces.cpp
         tests/model_surfaces_test.cpp
         tests/optimizer_test.cpp

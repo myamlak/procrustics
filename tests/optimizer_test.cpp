@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include "force_fields.hpp"
 #include "model_surfaces.hpp"
 #include "procrustics/optimizer.hpp"
 #include "symmetric_eigen.hpp"
@@ -433,13 +434,9 @@ struct NewtonReference {
   double lambdaMin = 0.0;
 };
 
-NewtonReference NewtonReferenceOf(const testing::LennardJonesCluster& cluster) {
-  const std::size_t n = cluster.Dimension();
-  std::vector<double> x = cluster.Positions();
-  for (double& value : x) {
-    value *= 0.99;
-  }
-  testing::OraclePoint point = cluster.Evaluate(x);
+NewtonReference NewtonReferenceOf(const testing::ModelSurface& model, std::vector<double> x) {
+  const std::size_t n = model.Dimension();
+  testing::OraclePoint point = model.Evaluate(x);
   for (int iteration = 0; iteration < 60; ++iteration) {
     if (LargestForce(point.gradient) < 1e-13) {
       break;
@@ -464,7 +461,7 @@ NewtonReference NewtonReferenceOf(const testing::LennardJonesCluster& cluster) {
     for (std::size_t i = 0; i < n; ++i) {
       x[i] -= shift[i];
     }
-    point = cluster.Evaluate(x);
+    point = model.Evaluate(x);
   }
   NewtonReference reference;
   reference.coordinates = x;
@@ -481,6 +478,27 @@ NewtonReference NewtonReferenceOf(const testing::LennardJonesCluster& cluster) {
   }
   reference.lambdaMin = smallest;
   return reference;
+}
+
+/// The Newton reference of an LJ cluster from its 0.99-scaled start.
+NewtonReference NewtonReferenceOf(const testing::LennardJonesCluster& cluster) {
+  std::vector<double> x = cluster.Positions();
+  for (double& value : x) {
+    value *= 0.99;
+  }
+  return NewtonReferenceOf(static_cast<const testing::ModelSurface&>(cluster), std::move(x));
+}
+
+/// The accepted steps an L-BFGS trajectory recorded: every row that is not a
+/// rejected line-search trial, less the final point.
+std::size_t AcceptedSteps(const OptimizationResult& result) {
+  std::size_t count = 0;
+  for (const StepRecord& row : result.trajectory) {
+    if (!row.rejected) {
+      ++count;
+    }
+  }
+  return count > 0 ? count - 1 : 0;
 }
 
 /// The bond list of a cluster start: every pair within 1.3 sigma of the pair
@@ -762,6 +780,276 @@ TEST(Optimizer, MinimisesTheLennardJonesSevenInTricWithBonds) {
   RecordProperty("lj7_tric_steps", std::to_string(result.trajectory.size() - 1));
   RecordProperty("lj7_tric_surface_calls", std::to_string(result.surfaceCalls));
   RecordProperty("lj7_tric_gradient_only", std::to_string(result.notes.gradientOnlySteps));
+}
+
+TEST(Optimizer, MinimisesTheLennardJonesClustersWithLbfgs) {
+  // L2, L3: Cartesian L-BFGS with memory 20 from the two cluster starts,
+  // against the Newton reference at the oracle profile.
+  {
+    const testing::LennardJonesCluster cluster = testing::LennardJonesCluster::Seven();
+    const NewtonReference reference = NewtonReferenceOf(cluster);
+    ModelAdapter surface(cluster, cluster.Dimension());
+    const std::vector<int> atomicNumbers(cluster.AtomCount(), 6);
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kCartesianLbfgs;
+    options.profile = Profile::kCustom;
+    options.custom = OracleProfile(reference.lambdaMin);
+    const OptimizationResult result =
+        Optimize(surface, cluster.Positions(), atomicNumbers, options);
+    ASSERT_EQ(result.status, Status::kOk) << result.message;
+    EXPECT_LE(std::abs(result.energy - reference.energy), 1e-10);
+    EXPECT_LE(KabschDistance(result.coordinates, reference.coordinates), 1e-8);
+    EXPECT_LE(AcceptedSteps(result), 50U);
+    RecordProperty("lj7_lbfgs_steps", std::to_string(AcceptedSteps(result)));
+    RecordProperty("lj7_lbfgs_calls", std::to_string(result.surfaceCalls));
+  }
+  {
+    const testing::LennardJonesCluster cluster = testing::LennardJonesCluster::Thirteen();
+    const NewtonReference reference = NewtonReferenceOf(cluster);
+    ModelAdapter surface(cluster, cluster.Dimension());
+    const std::vector<int> atomicNumbers(cluster.AtomCount(), 6);
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kCartesianLbfgs;
+    options.profile = Profile::kCustom;
+    options.custom = OracleProfile(reference.lambdaMin);
+    const OptimizationResult result =
+        Optimize(surface, cluster.Positions(), atomicNumbers, options);
+    ASSERT_EQ(result.status, Status::kOk) << result.message;
+    EXPECT_LE(std::abs(result.energy - reference.energy), 1e-10);
+    EXPECT_LE(KabschDistance(result.coordinates, reference.coordinates), 1e-8);
+    EXPECT_LE(AcceptedSteps(result), 50U);
+    RecordProperty("lj13_lbfgs_steps", std::to_string(AcceptedSteps(result)));
+    RecordProperty("lj13_lbfgs_calls", std::to_string(result.surfaceCalls));
+  }
+}
+
+TEST(Optimizer, MinimisesRosenbrockWithLbfgs) {
+  // L1, M1b: Cartesian L-BFGS with memory 20 from the standard Rosenbrock
+  // start, against the oracle profile.
+  const testing::RosenbrockSurface model(3);
+  ModelAdapter surface(model, 6);
+  const std::vector<int> atomicNumbers = {6, 6};
+  const std::vector<double> start = {-1.2, 1.0, -1.2, 1.0, -1.2, 1.0};
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kCartesianLbfgs;
+  options.invariance = Invariance::kNone;
+  options.profile = Profile::kCustom;
+  options.custom = OracleProfile(0.39936);
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  double largest = 0.0;
+  for (double value : result.coordinates) {
+    largest = std::max(largest, std::abs(value - 1.0));
+  }
+  EXPECT_LE(largest, 1e-8);
+  EXPECT_LE(AcceptedSteps(result), 100U);
+  RecordProperty("lbfgs_rosenbrock_steps", std::to_string(AcceptedSteps(result)));
+  RecordProperty("lbfgs_rosenbrock_calls", std::to_string(result.surfaceCalls));
+}
+
+TEST(Optimizer, MinimisesRosenbrockInCartesian) {
+  // M1: Cartesian RFO on Rosenbrock with the rigid-body projection off. The
+  // oracle profile's curvature-tied force bar is not reached at 500 steps;
+  // the gate is the distance from the minimum after the budget.
+  const testing::RosenbrockSurface model(3);
+  ModelAdapter surface(model, 6);
+  const std::vector<int> atomicNumbers = {6, 6};
+  const std::vector<double> start = {-1.2, 1.0, -1.2, 1.0, -1.2, 1.0};
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kCartesian;
+  options.invariance = Invariance::kNone;
+  options.profile = Profile::kCustom;
+  options.custom = OracleProfile(0.39936);
+  options.maxIterations = 500;
+  const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+  double largest = 0.0;
+  for (double value : result.coordinates) {
+    largest = std::max(largest, std::abs(value - 1.0));
+  }
+  EXPECT_LE(largest, 1e-8);
+  RecordProperty("rosenbrock_cartesian_steps", std::to_string(result.trajectory.size() - 1));
+  RecordProperty("rosenbrock_cartesian_calls", std::to_string(result.surfaceCalls));
+  RecordProperty("rosenbrock_cartesian_status", std::to_string(static_cast<int>(result.status)));
+}
+
+TEST(Optimizer, FindsTheMullerBrownMinima) {
+  // M2: the three minima of the Müller-Brown surface, one atom in Cartesian
+  // coordinates with the rigid-body projection off and trust radius 0.1.
+  const testing::MullerBrownSurface model;
+  const std::array<std::array<double, 2>, 3> starts = {{{-0.4, 1.3}, {0.5, 0.2}, {-0.2, 0.6}}};
+  const std::array<std::array<double, 2>, 3> published = {
+      {{-0.558224, 1.441726}, {0.623499, 0.028038}, {-0.050011, 0.466694}}};
+  for (std::size_t k = 0; k < starts.size(); ++k) {
+    const std::vector<double> start = {starts[k][0], starts[k][1], 0.0};
+    const NewtonReference reference = NewtonReferenceOf(
+        model, {published[k][0], published[k][1]});
+    EXPECT_NEAR(reference.coordinates[0], published[k][0], 1e-5);
+    EXPECT_NEAR(reference.coordinates[1], published[k][1], 1e-5);
+    ModelAdapter surface(model, 3);
+    const std::vector<int> atomicNumbers = {6};
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kCartesian;
+    options.invariance = Invariance::kNone;
+    options.profile = Profile::kCustom;
+    options.custom = OracleProfile(reference.lambdaMin);
+    options.trustRadius = 0.1;
+    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+    ASSERT_EQ(result.status, Status::kOk) << result.message;
+    EXPECT_LE(std::abs(result.coordinates[0] - reference.coordinates[0]), 1e-10);
+    EXPECT_LE(std::abs(result.coordinates[1] - reference.coordinates[1]), 1e-10);
+    RecordProperty("muller_brown_steps_" + std::to_string(k),
+                   std::to_string(result.trajectory.size() - 1));
+  }
+}
+
+TEST(Optimizer, MinimisesTheMorseTriatomicInEverySystem) {
+  // M4: the Morse triatomic (D = 0.1, a = 1, re = 2) from a distorted start,
+  // in all three coordinate systems, at the oracle profile.
+  const testing::MorseTriatomicSurface morse(0.1, 1.0, 2.0);
+  const std::vector<double> exact = morse.ReferenceGeometry();
+  constexpr std::array<double, 9> displacement = {0.1,  -0.2, 0.05, 0.3, 0.1,
+                                                  -0.1, -0.2, 0.25, 0.1};
+  std::vector<double> start = exact;
+  for (std::size_t i = 0; i < start.size(); ++i) {
+    start[i] += displacement[i];
+  }
+  const std::vector<int> atomicNumbers = {1, 1, 1};
+  const Coordinates systems[] = {Coordinates::kCartesian, Coordinates::kRedundantInternal,
+                                 Coordinates::kTric};
+  const char* names[] = {"cartesian", "redundant", "tric"};
+  for (std::size_t k = 0; k < 3; ++k) {
+    ModelAdapter surface(morse, 9);
+    OptimizerOptions options;
+    options.coordinates = systems[k];
+    options.profile = Profile::kCustom;
+    options.custom = OracleProfile(0.1);
+    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+    ASSERT_EQ(result.status, Status::kOk) << names[k] << ": " << result.message;
+    EXPECT_LE(std::abs(result.energy - morse.MinimumEnergy()), 1e-12);
+    EXPECT_LE(KabschDistance(result.coordinates, exact), 1e-8);
+    RecordProperty(std::string("morse_") + names[k] + "_steps",
+                   std::to_string(result.trajectory.size() - 1));
+  }
+}
+
+TEST(Optimizer, RecordsTheValenceForceFieldSteps) {
+  // M5 (record): the water and benzene force fields, every profile in every
+  // coordinate system, steps and calls recorded.
+  struct ProfileRow {
+    Profile profile;
+    const char* name;
+  };
+  const ProfileRow profiles[] = {{Profile::kLoose, "loose"},
+                                 {Profile::kDefault, "default"},
+                                 {Profile::kTight, "tight"},
+                                 {Profile::kVeryTight, "verytight"}};
+  struct SystemRow {
+    Coordinates coordinates;
+    const char* name;
+  };
+  const SystemRow systems[] = {{Coordinates::kCartesian, "cartesian"},
+                               {Coordinates::kRedundantInternal, "redundant"},
+                               {Coordinates::kTric, "tric"}};
+  {
+    testing::ValenceForceField water = testing::WaterForceField();
+    const std::vector<double> start = testing::WaterStart();
+    const std::vector<int> waterAtoms = {8, 1, 1};
+    for (const SystemRow& system : systems) {
+      for (const ProfileRow& profile : profiles) {
+        OptimizerOptions options;
+        options.coordinates = system.coordinates;
+        options.profile = profile.profile;
+        const OptimizationResult result = Optimize(water, start, waterAtoms, options);
+        ASSERT_EQ(result.status, Status::kOk)
+            << "water " << system.name << " " << profile.name << ": " << result.message;
+        const std::string prefix =
+            std::string("water_") + system.name + "_" + profile.name;
+        RecordProperty(prefix + "_steps", std::to_string(result.trajectory.size() - 1));
+        RecordProperty(prefix + "_calls", std::to_string(result.surfaceCalls));
+        RecordProperty(prefix + "_bt_fallbacks",
+                       std::to_string(result.notes.backTransformFallbacks));
+        RecordProperty(prefix + "_energy", std::to_string(result.energy));
+      }
+    }
+  }
+  {
+    testing::ValenceForceField benzene = testing::BenzeneForceField();
+    const std::vector<double> start = testing::BenzeneStart();
+    const std::vector<double> exact = testing::BenzeneExact();
+    const std::vector<int> benzeneAtoms = {6, 6, 6, 6, 6, 6, 1, 1, 1, 1, 1, 1};
+    for (const SystemRow& system : systems) {
+      for (const ProfileRow& profile : profiles) {
+        OptimizerOptions options;
+        options.coordinates = system.coordinates;
+        options.profile = profile.profile;
+        const OptimizationResult result = Optimize(benzene, start, benzeneAtoms, options);
+        ASSERT_EQ(result.status, Status::kOk)
+            << "benzene " << system.name << " " << profile.name << ": " << result.message;
+        const std::string prefix =
+            std::string("benzene_") + system.name + "_" + profile.name;
+        RecordProperty(prefix + "_steps", std::to_string(result.trajectory.size() - 1));
+        RecordProperty(prefix + "_calls", std::to_string(result.surfaceCalls));
+        RecordProperty(prefix + "_bt_fallbacks",
+                       std::to_string(result.notes.backTransformFallbacks));
+        RecordProperty(prefix + "_energy", std::to_string(result.energy));
+        RecordProperty(prefix + "_distance", std::to_string(KabschDistance(result.coordinates, exact)));
+      }
+    }
+  }
+}
+
+TEST(Optimizer, FrozenAtomsStayBitForBitInLbfgs) {
+  // L4: the frozen-atom mask: the water force field with O frozen; the
+  // oxygen keeps its start coordinates exactly and the hydrogens settle.
+  testing::ValenceForceField water = testing::WaterForceField();
+  const std::vector<double> start = testing::WaterStart();
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kCartesianLbfgs;
+  Constraint frozen;
+  frozen.kind = ConstraintKind::kFrozenAtom;
+  frozen.atoms = {0, 0, 0, 0};
+  options.constraints = {frozen};
+  const std::vector<int> waterAtoms = {8, 1, 1};
+  const OptimizationResult result = Optimize(water, start, waterAtoms, options);
+  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  for (std::size_t d = 0; d < 3; ++d) {
+    EXPECT_EQ(result.coordinates[d], start[d]);
+  }
+  EXPECT_LE(std::abs(result.energy), 1e-8);
+  RecordProperty("lbfgs_frozen_steps", std::to_string(AcceptedSteps(result)));
+  RecordProperty("lbfgs_frozen_energy", std::to_string(result.energy));
+}
+
+TEST(Optimizer, RefusesGeometricConstraintsAndConstraintsOffLbfgs) {
+  // L5: a geometric constraint on the L-BFGS path is refused with
+  // kConstraintsUnsupported; the RFO paths refuse constraints too in this
+  // release; an atom index outside the geometry is invalid input.
+  testing::ValenceForceField water = testing::WaterForceField();
+  const std::vector<double> start = testing::WaterStart();
+  Constraint distance;
+  distance.kind = ConstraintKind::kDistance;
+  distance.atoms = {0, 1, 0, 0};
+  distance.target = 2.0;
+  OptimizerOptions lbfgs;
+  lbfgs.coordinates = Coordinates::kCartesianLbfgs;
+  lbfgs.constraints = {distance};
+  const std::vector<int> waterAtoms = {8, 1, 1};
+  const OptimizationResult refusedLbfgs = Optimize(water, start, waterAtoms, lbfgs);
+  EXPECT_EQ(refusedLbfgs.status, Status::kUnsupported);
+  EXPECT_EQ(refusedLbfgs.reason, Reason::kConstraintsUnsupported);
+  OptimizerOptions rfo;
+  rfo.constraints = {distance};
+  const OptimizationResult refusedRfo = Optimize(water, start, waterAtoms, rfo);
+  EXPECT_EQ(refusedRfo.status, Status::kUnsupported);
+  EXPECT_EQ(refusedRfo.reason, Reason::kConstraintsUnsupported);
+  OptimizerOptions invalid;
+  invalid.coordinates = Coordinates::kCartesianLbfgs;
+  Constraint outside;
+  outside.kind = ConstraintKind::kFrozenAtom;
+  outside.atoms = {7, 0, 0, 0};
+  invalid.constraints = {outside};
+  const OptimizationResult refusedInvalid = Optimize(water, start, waterAtoms, invalid);
+  EXPECT_EQ(refusedInvalid.reason, Reason::kInvalidInput);
 }
 
 TEST(Optimizer, DiagnosesAWrongGradient) {
