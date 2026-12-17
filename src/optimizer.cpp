@@ -1682,6 +1682,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   std::vector<double> previousStep;
   double previousEnergyChange = 0.0;
   std::size_t consecutiveRejections = 0;
+  std::size_t consecutiveBoundRejections = 0;
 
   for (std::size_t iteration = 0; iteration <= options.maxIterations; ++iteration) {
     if (tric) {
@@ -2019,6 +2020,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         coordinates[i] -= cartesianStep[i];
       }
       ++consecutiveRejections;
+      consecutiveBoundRejections = 0;
       ++result.notes.rejectedSteps;
       result.trajectory.back().rejected = true;
       result.trajectory.back().predicted = predicted;
@@ -2102,6 +2104,15 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         coordinates[i] -= cartesianStep[i];
       }
       ++consecutiveRejections;
+      // A rejection counts towards collapse only when the step reached the
+      // trust radius: a radius the step does not touch cannot be the reason
+      // the step failed. A step inside the radius (the augmented-Hessian step
+      // was taken unscaled) breaks the streak.
+      if (stepNorm >= (1.0 - 1e-9) * trustRadius) {
+        ++consecutiveBoundRejections;
+      } else {
+        consecutiveBoundRejections = 0;
+      }
       ++result.notes.rejectedSteps;
       result.trajectory.back().rejected = true;
       result.trajectory.back().predicted = predicted;
@@ -2114,7 +2125,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       trustRadius = std::max(0.25 * stepNorm, options.minTrustRadius);
       // Collapse needs both the retry count and the floor: one rejection that
       // shrinks the radius to its floor is a retry, not a collapse.
-      if (consecutiveRejections >= 3 && trustRadius <= options.minTrustRadius) {
+      if (consecutiveBoundRejections >= 3 && trustRadius <= options.minTrustRadius) {
         std::string diagnosis;
         const bool consistent = DirectionalCheck(surface, coordinates, gradient, cartesianStep,
                                                  result.surfaceCalls, result.directional, diagnosis);
@@ -2197,6 +2208,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       ++result.notes.skippedUpdates;
     }
     consecutiveRejections = 0;
+    consecutiveBoundRejections = 0;
     result.trajectory.back().predicted = predicted;
     result.trajectory.back().actual = actual;
     result.trajectory.back().updateSkipped = updateSkipped;

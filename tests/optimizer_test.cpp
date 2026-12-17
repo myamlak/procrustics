@@ -1207,13 +1207,18 @@ TEST(Optimizer, RefusesGeometricConstraintsAndConstraintsOffLbfgs) {
   EXPECT_EQ(refusedInvalid.reason, Reason::kInvalidInput);
 }
 
-TEST(Optimizer, CartesianFromAUnitHessianCollapsesAtTheTrustFloorOnLennardJones) {
-  // The recorded floor limitation: Cartesian RFO from a unit start Hessian on
-  // the reduced-unit clusters collapses at the trust floor because their
-  // curvatures are near 400 against the floor's assumed ~0.5. The collapse is
-  // diagnosed as trust-collapse: the gradient is consistent (on a
-  // reduced-unit surface the directional check confirms at h = 1e-4 when the
-  // coarse h = 1e-3 stencil is truncated).
+TEST(Optimizer, TrustCollapseNeedsRejectionsThatReachedTheTrustRadius) {
+  // Cartesian RFO from a unit start Hessian on the reduced-unit clusters:
+  // their curvatures are near 400 against the unit model's ~0.5. On LJ7 the
+  // rejected steps reach the trust radius, so three consecutive rejections at
+  // the floor end the run in trust collapse, diagnosed as such: the gradient
+  // is consistent (on a reduced-unit surface the directional check confirms
+  // at h = 1e-4 when the coarse h = 1e-3 stencil is truncated).
+  //
+  // LJ13 rejects three consecutive steps at the floor that lie inside the
+  // radius (step norms ~1e-4 against 1e-3): a radius the step does not touch
+  // cannot be the reason the step failed, so they do not count and the run
+  // goes on to converge to the Newton reference.
   const testing::LennardJonesCluster clusters[] = {testing::LennardJonesCluster::Seven(),
                                                    testing::LennardJonesCluster::Thirteen()};
   const char* names[] = {"lj7", "lj13"};
@@ -1232,26 +1237,28 @@ TEST(Optimizer, CartesianFromAUnitHessianCollapsesAtTheTrustFloorOnLennardJones)
     }
     const OptimizationResult result =
         Optimize(surface, cluster.Positions(), atomicNumbers, options);
-    EXPECT_EQ(result.status, Status::kNotConverged) << names[k];
-    EXPECT_EQ(result.reason, Reason::kTrustCollapse) << names[k];
-    EXPECT_TRUE(result.directional.consistent) << names[k];
-    EXPECT_GT(result.notes.rejectedSteps, 0U) << names[k];
-    if (k == 1) {
-      // LJ13 collapsed too close to the minimum for the h = 1e-3 stencil to
-      // judge (its truncation exceeds the gradient's directional derivative);
-      // the h = 1e-4 confirmation decides.
-      EXPECT_EQ(result.directional.step, 1e-4);
-    }
     const double distance = KabschDistance(result.coordinates, reference.coordinates);
     RecordProperty(std::string(names[k]) + "_unit_hessian_distance", std::to_string(distance));
     RecordProperty(std::string(names[k]) + "_unit_hessian_steps",
                    std::to_string(result.trajectory.size() - 1));
-    RecordProperty(std::string(names[k]) + "_unit_hessian_directional_step",
-                   std::to_string(result.directional.step));
-    RecordProperty(std::string(names[k]) + "_unit_hessian_analytic",
-                   std::to_string(result.directional.analytic));
-    RecordProperty(std::string(names[k]) + "_unit_hessian_central",
-                   std::to_string(result.directional.centralDifference));
+    RecordProperty(std::string(names[k]) + "_unit_hessian_rejected",
+                   std::to_string(result.notes.rejectedSteps));
+    if (k == 0) {
+      EXPECT_EQ(result.status, Status::kNotConverged);
+      EXPECT_EQ(result.reason, Reason::kTrustCollapse);
+      EXPECT_TRUE(result.directional.consistent);
+      EXPECT_GT(result.notes.rejectedSteps, 0U);
+      RecordProperty("lj7_unit_hessian_directional_step",
+                     std::to_string(result.directional.step));
+      RecordProperty("lj7_unit_hessian_analytic",
+                     std::to_string(result.directional.analytic));
+      RecordProperty("lj7_unit_hessian_central",
+                     std::to_string(result.directional.centralDifference));
+    } else {
+      ASSERT_EQ(result.status, Status::kOk) << DescribeRun(result);
+      EXPECT_LE(std::abs(result.energy - reference.energy), 1e-10);
+      EXPECT_LE(distance, 1e-8);
+    }
   }
 }
 

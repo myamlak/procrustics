@@ -151,7 +151,8 @@ struct Constraint {
 enum class Reason : std::uint16_t {
   kNone = 0, ///< Converged; no failure.
   kStepLimit = 1, ///< The iteration budget was spent.
-  kTrustCollapse = 2, ///< The trust radius reached its floor with a consistent gradient.
+  kTrustCollapse = 2, ///< Three consecutive rejected steps that reached the trust radius,
+                      ///< with the radius at its floor and a consistent gradient.
   kGradientInconsistent = 3, ///< The gradient disagrees with a central difference of the energy.
   kSurfaceNotConverged = 4, ///< The surface did not converge at successive trial points.
   kSurfaceError = 5, ///< The surface failed, or did not produce what it promised.
@@ -323,6 +324,12 @@ struct OptimizerOptions {
 /// m, the Liu-Nocedal scaling and an Armijo line search with cubic
 /// backtracking. The convergence test is on the projected Cartesian gradient
 /// and the Cartesian step, so the result is coordinate-system independent.
+///
+/// A ratio-test rejection counts towards Reason::kTrustCollapse only when the
+/// step reached the trust radius: a radius the step does not touch cannot be
+/// the reason the step failed. Three consecutive such rejections with the
+/// radius at its floor end the run in that reason; a rejection of a step
+/// inside the radius restarts the count.
 ///
 /// \param surface What answers energies and gradients. It is evaluated at the
 /// start and once per trial step; a trial whose computation did not converge
