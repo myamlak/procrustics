@@ -7,6 +7,7 @@
 #include <numbers>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -253,6 +254,25 @@ class LinearBendingSurface final : public Surface {
     }
     return Status::kOk;
   }
+};
+
+/// A Surface that refuses an energy-only request — the optimiser's diagnostic
+/// after a trust collapse — and answers everything else.
+class DiagnosticRefusingSurface final : public Surface {
+ public:
+  explicit DiagnosticRefusingSurface(Surface& inner) : inner_(inner) {}
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    if (request == Request::kEnergy) {
+      message = "the surface refuses energy-only diagnostic evaluations";
+      return Status::kSurfaceFailed;
+    }
+    return inner_.Evaluate(coordinates, request, point, message);
+  }
+
+ private:
+  Surface& inner_;
 };
 
 /// A Surface whose energy is not finite: numbers the optimiser must refuse
@@ -890,6 +910,21 @@ TEST(Optimizer, MinimisesTheLennardJonesClustersWithLbfgs) {
     EXPECT_LE(AcceptedSteps(result), 50U);
     RecordProperty("lj7_lbfgs_steps", std::to_string(AcceptedSteps(result)));
     RecordProperty("lj7_lbfgs_calls", std::to_string(result.surfaceCalls));
+    // The same run from a rotated start: the projection of the gradient off
+    // the rigid-body motions keeps the direction in the internal subspace.
+    std::vector<double> rotated = cluster.Positions();
+    const double cosine = std::cos(0.7);
+    const double sine = std::sin(0.7);
+    for (std::size_t a = 0; a < cluster.AtomCount(); ++a) {
+      const double x0 = rotated[3 * a];
+      const double y0 = rotated[3 * a + 1];
+      rotated[3 * a] = cosine * x0 - sine * y0;
+      rotated[3 * a + 1] = sine * x0 + cosine * y0;
+    }
+    const OptimizationResult rotatedResult = Optimize(surface, rotated, atomicNumbers, options);
+    ASSERT_EQ(rotatedResult.status, Status::kOk) << rotatedResult.message;
+    EXPECT_LE(KabschDistance(rotatedResult.coordinates, reference.coordinates), 1e-8);
+    EXPECT_EQ(AcceptedSteps(rotatedResult), AcceptedSteps(result));
   }
   {
     const testing::LennardJonesCluster cluster = testing::LennardJonesCluster::Thirteen();
@@ -1254,6 +1289,50 @@ TEST(Optimizer, LbfgsRefusesTransitionStatesAndAnswersFailedStarts) {
     EXPECT_EQ(result.status, Status::kSurfaceFailed);
     EXPECT_EQ(result.reason, Reason::kSurfaceError);
   }
+  {
+    // An explicit initial Hessian is refused by name on the L-BFGS path, and a
+    // malformed one is refused as invalid input before the route is taken.
+    ModelAdapter surface(morse, 9);
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kCartesianLbfgs;
+    options.initialHessian.assign(81, 0.0);
+    for (std::size_t i = 0; i < 9; ++i) {
+      options.initialHessian[i * 9 + i] = 1.0;
+    }
+    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+    EXPECT_EQ(result.reason, Reason::kInvalidInput);
+    EXPECT_FALSE(result.message.empty());
+    OptimizerOptions malformed = options;
+    malformed.initialHessian = {1.0, 2.0};
+    const OptimizationResult refused = Optimize(surface, start, atomicNumbers, malformed);
+    EXPECT_EQ(refused.reason, Reason::kInvalidInput);
+  }
+}
+
+TEST(Optimizer, ADiagnosticThatCannotBeMadeCountsAsConsistent) {
+  // The surface refuses the energy-only diagnostic evaluation: the collapse
+  // is reported as trust collapse, with the directional numbers left zero and
+  // consistent true.
+  const testing::LennardJonesCluster cluster = testing::LennardJonesCluster::Seven();
+  const NewtonReference reference = NewtonReferenceOf(cluster);
+  ModelAdapter model(cluster, cluster.Dimension());
+  DiagnosticRefusingSurface surface(model);
+  const std::vector<int> atomicNumbers(cluster.AtomCount(), 6);
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kCartesian;
+  options.profile = Profile::kCustom;
+  options.custom = OracleProfile(reference.lambdaMin);
+  options.initialHessian.assign(cluster.Dimension() * cluster.Dimension(), 0.0);
+  for (std::size_t i = 0; i < cluster.Dimension(); ++i) {
+    options.initialHessian[i * cluster.Dimension() + i] = 1.0;
+  }
+  const OptimizationResult result =
+      Optimize(surface, cluster.Positions(), atomicNumbers, options);
+  EXPECT_EQ(result.reason, Reason::kTrustCollapse);
+  EXPECT_TRUE(result.directional.consistent);
+  EXPECT_EQ(result.directional.analytic, 0.0);
+  EXPECT_EQ(result.directional.centralDifference, 0.0);
+  EXPECT_EQ(result.directional.step, 1e-3);
 }
 
 TEST(Optimizer, DiagnosesAWrongGradient) {
@@ -1550,45 +1629,67 @@ TEST(Optimizer, RefusesASaddleStartWithoutNegativeCurvature) {
 }
 
 #if defined(PROCRUSTICS_LONG_TESTS)
-TEST(Optimizer, RecordsTheSpcFwClusterRfoSteps) {
-  // M6 (record, long): flexible SPC/Fw water clusters at the tight profile,
-  // n = 2, 6, 10, 20, in the three RFO coordinate systems. The bar: TRIC
-  // converges at tight for every cluster; the other rows are recorded.
-  const std::size_t molecules[] = {2, 6, 10, 20};
-  for (const std::size_t count : molecules) {
-    testing::SpcFwCluster surface(count);
-    const std::vector<double> start = testing::SpcFwStart(count, static_cast<unsigned>(count));
-    std::vector<int> atomicNumbers;
-    for (std::size_t m = 0; m < count; ++m) {
-      atomicNumbers.push_back(8);
-      atomicNumbers.push_back(1);
-      atomicNumbers.push_back(1);
+/// One M6 row: the SPC/Fw cluster of \p count molecules at the tight profile
+/// in the three RFO coordinate systems. The bar: TRIC converges at tight; the
+/// other rows are recorded. Returns the properties for the caller's test to
+/// record. Each cluster is a test of its own so that a timeout names the row.
+std::vector<std::pair<std::string, std::string>> RunSpcFwClusterRfo(std::size_t count) {
+  testing::SpcFwCluster surface(count);
+  const std::vector<double> start = testing::SpcFwStart(count, static_cast<unsigned>(count));
+  std::vector<int> atomicNumbers;
+  for (std::size_t m = 0; m < count; ++m) {
+    atomicNumbers.push_back(8);
+    atomicNumbers.push_back(1);
+    atomicNumbers.push_back(1);
+  }
+  struct SystemRow {
+    Coordinates coordinates;
+    const char* name;
+  };
+  const SystemRow systems[] = {{Coordinates::kCartesian, "cartesian"},
+                               {Coordinates::kRedundantInternal, "redundant"},
+                               {Coordinates::kTric, "tric"}};
+  std::vector<std::pair<std::string, std::string>> properties;
+  for (const SystemRow& system : systems) {
+    OptimizerOptions options;
+    options.coordinates = system.coordinates;
+    options.maxIterations = 400;
+    const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
+    const std::string prefix = "spcfw_" + std::to_string(count) + "_" + system.name;
+    properties.emplace_back(prefix + "_status",
+                            std::to_string(static_cast<int>(result.status)));
+    properties.emplace_back(prefix + "_steps", std::to_string(result.trajectory.size() - 1));
+    properties.emplace_back(prefix + "_calls", std::to_string(result.surfaceCalls));
+    properties.emplace_back(prefix + "_rejected",
+                            std::to_string(result.notes.rejectedSteps));
+    properties.emplace_back(prefix + "_bt_fallbacks",
+                            std::to_string(result.notes.backTransformFallbacks));
+    properties.emplace_back(prefix + "_energy", std::to_string(result.energy));
+    if (system.coordinates == Coordinates::kTric) {
+      EXPECT_EQ(result.status, Status::kOk) << "(H2O)" << count << " tric: " << result.message;
     }
-    struct SystemRow {
-      Coordinates coordinates;
-      const char* name;
-    };
-    const SystemRow systems[] = {{Coordinates::kCartesian, "cartesian"},
-                                 {Coordinates::kRedundantInternal, "redundant"},
-                                 {Coordinates::kTric, "tric"}};
-    for (const SystemRow& system : systems) {
-      OptimizerOptions options;
-      options.coordinates = system.coordinates;
-      options.maxIterations = 400;
-      const OptimizationResult result = Optimize(surface, start, atomicNumbers, options);
-      const std::string prefix = "spcfw_" + std::to_string(count) + "_" + system.name;
-      RecordProperty(prefix + "_status", std::to_string(static_cast<int>(result.status)));
-      RecordProperty(prefix + "_steps", std::to_string(result.trajectory.size() - 1));
-      RecordProperty(prefix + "_calls", std::to_string(result.surfaceCalls));
-      RecordProperty(prefix + "_rejected", std::to_string(result.notes.rejectedSteps));
-      RecordProperty(prefix + "_bt_fallbacks",
-                     std::to_string(result.notes.backTransformFallbacks));
-      RecordProperty(prefix + "_energy", std::to_string(result.energy));
-      if (system.coordinates == Coordinates::kTric) {
-        EXPECT_EQ(result.status, Status::kOk)
-            << "(H2O)" << count << " tric: " << result.message;
-      }
-    }
+  }
+  return properties;
+}
+
+TEST(Optimizer, RecordsTheSpcFwClusterRfoTwoWaters) {
+  for (const auto& [key, value] : RunSpcFwClusterRfo(2)) {
+    RecordProperty(key, value);
+  }
+}
+TEST(Optimizer, RecordsTheSpcFwClusterRfoSixWaters) {
+  for (const auto& [key, value] : RunSpcFwClusterRfo(6)) {
+    RecordProperty(key, value);
+  }
+}
+TEST(Optimizer, RecordsTheSpcFwClusterRfoTenWaters) {
+  for (const auto& [key, value] : RunSpcFwClusterRfo(10)) {
+    RecordProperty(key, value);
+  }
+}
+TEST(Optimizer, RecordsTheSpcFwClusterRfoTwentyWaters) {
+  for (const auto& [key, value] : RunSpcFwClusterRfo(20)) {
+    RecordProperty(key, value);
   }
 }
 

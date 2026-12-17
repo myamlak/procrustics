@@ -655,14 +655,18 @@ bool Converged(const Measurements& measurements, const Criteria& criteria, bool 
   return stepPass || measurements.maxForce < criteria.maxForce / 100.0;
 }
 
+/// The outcome of one central-difference comparison.
+enum class DirectionalVerdict { kAgree, kDisagree, kUnavailable };
+
 /// The central-difference comparison at one displacement: the finite
 /// difference of the energy along \p direction and whether it agrees with the
-/// gradient's directional derivative. False (and the numbers left alone) when
-/// an energy evaluation fails.
-bool DirectionalAgreement(Surface& surface, std::span<const double> coordinates,
-                          std::span<const double> gradient, std::span<const double> direction,
-                          double h, std::size_t& surfaceCalls, double& analytic,
-                          double& finiteDifference) {
+/// gradient's directional derivative. Unavailable when an energy evaluation
+/// fails; the numbers are then left alone.
+DirectionalVerdict DirectionalAgreement(Surface& surface, std::span<const double> coordinates,
+                                        std::span<const double> gradient,
+                                        std::span<const double> direction, double h,
+                                        std::size_t& surfaceCalls, double& analytic,
+                                        double& finiteDifference) {
   std::vector<double> plus(coordinates.begin(), coordinates.end());
   std::vector<double> minus(coordinates.begin(), coordinates.end());
   for (std::size_t i = 0; i < plus.size(); ++i) {
@@ -674,17 +678,19 @@ bool DirectionalAgreement(Surface& surface, std::span<const double> coordinates,
   SurfacePoint pointMinus;
   ++surfaceCalls;
   if (surface.Evaluate(plus, Request::kEnergy, pointPlus, text) != Status::kOk) {
-    return false;
+    return DirectionalVerdict::kUnavailable;
   }
   ++surfaceCalls;
   if (surface.Evaluate(minus, Request::kEnergy, pointMinus, text) != Status::kOk) {
-    return false;
+    return DirectionalVerdict::kUnavailable;
   }
   finiteDifference = (pointPlus.energy - pointMinus.energy) / (2.0 * h);
   analytic = Dot(gradient, direction);
-  return (finiteDifference == 0.0 && analytic == 0.0) ||
-         (std::signbit(finiteDifference) == std::signbit(analytic) &&
-          std::abs(finiteDifference - analytic) <= 0.05 * std::abs(finiteDifference) + 1e-6);
+  const bool agrees = (finiteDifference == 0.0 && analytic == 0.0) ||
+                      (std::signbit(finiteDifference) == std::signbit(analytic) &&
+                       std::abs(finiteDifference - analytic) <=
+                           0.05 * std::abs(finiteDifference) + 1e-6);
+  return agrees ? DirectionalVerdict::kAgree : DirectionalVerdict::kDisagree;
 }
 
 /// Whether the surface's gradient agrees with a central difference of its
@@ -694,7 +700,10 @@ bool DirectionalAgreement(Surface& surface, std::span<const double> coordinates,
 /// h squared and the reduced-unit surfaces carry curvatures in the hundreds.
 /// The reported numbers are those of the test that decided: the h = 1e-3
 /// stencil when it agrees or when both disagree, the h = 1e-4 stencil when
-/// only it agrees. An evaluation that cannot be made counts as consistent.
+/// only it agrees. A surface that cannot answer the coarse energy evaluations
+/// is unavailable, and the check counts as consistent: the failure path then
+/// reports the trust radius, not a gradient inconsistency (if only the refined
+/// stencil is unavailable, the coarse disagreement stands).
 bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
                       std::span<const double> gradient, std::span<const double> step,
                       std::size_t& surfaceCalls, DirectionalTest& directional,
@@ -710,13 +719,22 @@ bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
   double analytic = 0.0;
   double finiteDifference = 0.0;
   double stepUsed = 1e-3;
-  bool consistent = DirectionalAgreement(surface, coordinates, gradient, direction, 1e-3,
-                                         surfaceCalls, analytic, finiteDifference);
+  const DirectionalVerdict coarse = DirectionalAgreement(surface, coordinates, gradient, direction,
+                                                         1e-3, surfaceCalls, analytic,
+                                                         finiteDifference);
+  if (coarse == DirectionalVerdict::kUnavailable) {
+    directional = DirectionalTest{};
+    directional.consistent = true;
+    return true;
+  }
+  bool consistent = coarse == DirectionalVerdict::kAgree;
   if (!consistent) {
     double refinedAnalytic = 0.0;
     double refinedDifference = 0.0;
-    if (DirectionalAgreement(surface, coordinates, gradient, direction, 1e-4, surfaceCalls,
-                             refinedAnalytic, refinedDifference)) {
+    const DirectionalVerdict refined =
+        DirectionalAgreement(surface, coordinates, gradient, direction, 1e-4, surfaceCalls,
+                             refinedAnalytic, refinedDifference);
+    if (refined == DirectionalVerdict::kAgree) {
       consistent = true;
       analytic = refinedAnalytic;
       finiteDifference = refinedDifference;
@@ -987,6 +1005,13 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
   for (std::size_t i = 0; i < n; ++i) {
     gradient[i] = rawGradient[i] * mask[i];
   }
+  // The masked gradient is projected off the rigid-body motions once here and
+  // at every trial point: the two-loop directions and the curvature pairs then
+  // stay in the projected subspace by construction.
+  if (invariant) {
+    const RigidProjector projector(x);
+    projector.Project(gradient);
+  }
   double energy = point.energy;
   std::uint64_t fingerprint = point.fingerprint;
 
@@ -1062,12 +1087,7 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
   std::size_t consecutiveRejections = 0;
 
   for (std::size_t iteration = 0; iteration <= options.maxIterations; ++iteration) {
-    std::vector<double> projectedGradient = gradient;
-    if (invariant) {
-      const RigidProjector projector(x);
-      projector.Project(projectedGradient);
-    }
-    const Measurements measurements = Measure(projectedGradient, iteration > 0, previousStep);
+    const Measurements measurements = Measure(gradient, iteration > 0, previousStep);
     StepRecord row;
     row.energy = energy;
     row.maxForce = measurements.maxForce;
@@ -1198,20 +1218,19 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
       for (std::size_t i = 0; i < n; ++i) {
         trialGradient[i] = trialPoint.gradient[i] * mask[i];
       }
+      if (invariant) {
+        const RigidProjector projector(xn);
+        projector.Project(trialGradient);
+      }
       if (trialPoint.energy <= energy + 1e-4 * trialLength * gp) {
         break;
       }
       ++result.notes.rejectedSteps;
       StepRecord trialRow;
       trialRow.energy = trialPoint.energy;
-      std::vector<double> trialProjected = trialGradient;
-      if (invariant) {
-        const RigidProjector projector(xn);
-        projector.Project(trialProjected);
-      }
       trialRow.maxForce = 0.0;
       double trialSquares = 0.0;
-      for (double value : trialProjected) {
+      for (double value : trialGradient) {
         trialRow.maxForce = std::max(trialRow.maxForce, std::abs(value));
         trialSquares += value * value;
       }
@@ -1323,6 +1342,21 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     result.message = "a custom profile needs positive force and step bars";
     return result;
   }
+  const std::size_t dimension = 3 * atomCount;
+  if (!options.initialHessian.empty() && options.initialHessian.size() != dimension * dimension) {
+    result.reason = Reason::kInvalidInput;
+    result.status = StatusOf(result.reason);
+    result.message = "the initial Hessian is not 3N x 3N";
+    result.coordinates = std::vector<double>(start.begin(), start.end());
+    return result;
+  }
+  if (!options.initialHessian.empty() && !AllFinite(options.initialHessian)) {
+    result.reason = Reason::kInvalidInput;
+    result.status = StatusOf(result.reason);
+    result.message = "the initial Hessian is not finite";
+    result.coordinates = std::vector<double>(start.begin(), start.end());
+    return result;
+  }
   if (options.invariance == Invariance::kNone && options.coordinates != Coordinates::kCartesian &&
       options.coordinates != Coordinates::kCartesianLbfgs) {
     result.reason = Reason::kNonInvariantInternals;
@@ -1331,6 +1365,13 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     return result;
   }
   if (options.coordinates == Coordinates::kCartesianLbfgs) {
+    if (!options.initialHessian.empty()) {
+      result.reason = Reason::kInvalidInput;
+      result.status = StatusOf(result.reason);
+      result.message = "the L-BFGS path takes no initial Hessian";
+      result.coordinates = std::vector<double>(start.begin(), start.end());
+      return result;
+    }
     return OptimizeLbfgs(surface, start, atomicNumbers, atomCount, options);
   }
   if (!options.constraints.empty()) {
@@ -1355,7 +1396,6 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     return result;
   }
 
-  const std::size_t dimension = 3 * atomCount;
   std::vector<double> coordinates(start.begin(), start.end());
   std::string text;
 
@@ -1439,20 +1479,6 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     }
   }
 
-  if (!options.initialHessian.empty() && options.initialHessian.size() != dimension * dimension) {
-    result.reason = Reason::kInvalidInput;
-    result.status = StatusOf(result.reason);
-    result.message = "the initial Hessian is not 3N x 3N";
-    result.coordinates = coordinates;
-    return result;
-  }
-  if (!options.initialHessian.empty() && !AllFinite(options.initialHessian)) {
-    result.reason = Reason::kInvalidInput;
-    result.status = StatusOf(result.reason);
-    result.message = "the initial Hessian is not finite";
-    result.coordinates = coordinates;
-    return result;
-  }
   std::vector<double> finiteDifferenceStartHessian;
   if (saddle && options.initialHessian.empty()) {
     SurfacePoint hessianPoint;

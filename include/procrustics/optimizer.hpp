@@ -192,7 +192,8 @@ struct DirectionalTest {
   double centralDifference = 0.0; ///< The central difference of the energy along p, Eh/Bohr.
   double step = 1e-3; ///< The displacement of the deciding stencil, Bohr: 1e-3, or 1e-4
                       ///< when the coarser stencil's truncation was too large to judge.
-  bool consistent = false; ///< Whether the two agree.
+  bool consistent = false; ///< Whether the two agree; true also when the surface could not
+                           ///< answer the diagnostic energy evaluations (the numbers stay zero).
 };
 
 /// Non-fatal events counted in the record; never a Reason. Counters a release
@@ -280,10 +281,11 @@ struct OptimizerOptions {
   /// supplies none; the L-BFGS path starts from the scaled identity or its
   /// preconditioner instead.
   ModelHessianKind modelHessian = ModelHessianKind::kLindh;
-  /// An initial Cartesian Hessian, 3N x 3N row-major in Eh/Bohr^2, read by
-  /// the RFO paths only; empty means the model Hessian: kLindh gives the
-  /// Lindh rows in internal coordinates and 0.05 I in Cartesian steps, kUnit
-  /// the kind-free model (the identity in Cartesian steps).
+  /// An initial Cartesian Hessian, 3N x 3N row-major in Eh/Bohr^2, for the
+  /// RFO paths; the L-BFGS path refuses one with Reason::kInvalidInput. Empty
+  /// means the model Hessian: kLindh gives the Lindh rows in internal
+  /// coordinates and 0.05 I in Cartesian steps, kUnit the kind-free model
+  /// (the identity in Cartesian steps).
   std::vector<double> initialHessian;
   /// Explicit bond list for the internal coordinate sets, as (atom, atom)
   /// pairs; empty means the covalent-radius rule. With a bond list and an
