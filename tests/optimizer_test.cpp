@@ -6,6 +6,7 @@
 #include <functional>
 #include <numbers>
 #include <span>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -650,6 +651,29 @@ double KabschDistance(std::span<const double> x, std::span<const double> ref) {
   return largest;
 }
 
+/// A compact account of a run for a failing gate's message: the outcome, the
+/// counters and every trajectory row.
+std::string DescribeRun(const OptimizationResult& result) {
+  std::ostringstream text;
+  text << "status " << static_cast<int>(result.status) << ", reason "
+       << static_cast<int>(result.reason) << " (" << result.message << "); steps "
+       << (result.trajectory.empty() ? 0U : result.trajectory.size() - 1) << ", rejected "
+       << result.notes.rejectedSteps << ", gradient-only " << result.notes.gradientOnlySteps
+       << ", skipped " << result.notes.skippedUpdates << ", directional consistent "
+       << (result.directional.consistent ? "true" : "false") << ", analytic "
+       << result.directional.analytic << ", central " << result.directional.centralDifference
+       << ", h " << result.directional.step;
+  std::size_t index = 0;
+  for (const StepRecord& row : result.trajectory) {
+    text << "\n  row " << index++ << ": maxForce " << row.maxForce << ", trust "
+         << row.trustRadius << ", maxStep " << row.maxStep << ", predicted " << row.predicted
+         << ", actual " << row.actual << ", energy " << row.energy
+         << (row.rejected ? ", rejected" : "")
+         << (row.gradientOnly ? ", gradient-only" : "");
+  }
+  return text.str();
+}
+
 TEST(Optimizer, ProfilesCarryTheDesignBars) {
   const Criteria loose = CriteriaFor(Profile::kLoose);
   EXPECT_DOUBLE_EQ(loose.maxForce, 2.5e-3);
@@ -858,7 +882,9 @@ TEST(Optimizer, MinimisesTheLennardJonesSevenInRedundantInternals) {
   options.custom = OracleProfile(reference.lambdaMin);
   const OptimizationResult result =
       Optimize(surface, cluster.Positions(), std::span<const int>(), options);
-  ASSERT_EQ(result.status, Status::kOk) << result.message;
+  ASSERT_EQ(result.status, Status::kOk)
+      << DescribeRun(result) << "\nenergy error " << (result.energy - reference.energy)
+      << ", Kabsch distance " << KabschDistance(result.coordinates, reference.coordinates);
   EXPECT_EQ(result.trajectory.front().rank, 15U);
   EXPECT_LE(std::abs(result.energy - reference.energy), 1e-10);
   EXPECT_LE(KabschDistance(result.coordinates, reference.coordinates), 1e-8);
