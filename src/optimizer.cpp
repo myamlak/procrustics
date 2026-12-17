@@ -159,6 +159,9 @@ class RigidProjector {
   /// The number of rigid-body degrees of freedom removed.
   std::size_t Count() const noexcept { return basis_.size(); }
 
+  /// The orthonormal basis vectors themselves.
+  const std::vector<std::vector<double>>& Basis() const noexcept { return basis_; }
+
  private:
   void OrthonormaliseAgainst(std::vector<double>& candidate) {
     for (const auto& axis : basis_) {
@@ -212,32 +215,32 @@ double DistanceSquared(std::span<const double> positions, std::size_t i, std::si
   return dx * dx + dy * dy + dz * dz;
 }
 
-/// The diagonal Lindh (1995) model force constants in primitive space.
-/// The kind-free model Hessian: bond 0.5, angle 0.2, dihedral 0.1, everything
-/// else 0.05, Eh/Bohr^2 on the diagonal (the design's kUnit).
+/// The kind-free model Hessian (kUnit) in primitive space: bond 0.5, angle
+/// and linear bend 0.2, dihedral 0.1, and the Cartesian and rigid-body
+/// coordinates 1.0, Eh/Bohr^2 on the diagonal.
 std::vector<double> UnitModelHessian(const InternalCoordinates& coordinates) {
   const std::size_t n = coordinates.PrimitiveCount();
   std::vector<double> hessian(n * n, 0.0);
   for (std::size_t i = 0; i < n; ++i) {
-    double bar = 0.05;
+    double bar = 1.0;
     switch (coordinates.Primitives()[i].kind) {
       case PrimitiveKind::kBond:
+      case PrimitiveKind::kInterFragmentBond:
         bar = 0.5;
         break;
       case PrimitiveKind::kAngle:
+      case PrimitiveKind::kLinearBendX:
+      case PrimitiveKind::kLinearBendY:
         bar = 0.2;
         break;
       case PrimitiveKind::kDihedral:
         bar = 0.1;
         break;
-      case PrimitiveKind::kInterFragmentBond:
-      case PrimitiveKind::kLinearBendX:
-      case PrimitiveKind::kLinearBendY:
       case PrimitiveKind::kCartesian:
       case PrimitiveKind::kTranslation:
       case PrimitiveKind::kRotation:
       case PrimitiveKind::kLinearRotation:
-        bar = 0.05;
+        bar = 1.0;
         break;
     }
     hessian[i * n + i] = bar;
@@ -429,7 +432,10 @@ RfoStep RestrictedStep(const std::vector<double>& hessian, const std::vector<dou
 bool BfgsUpdate(std::vector<double>& hessian, const std::vector<double>& s,
                 const std::vector<double>& y, std::size_t n) {
   const double sy = Dot(s, y);
-  if (sy <= 1e-12) {
+  // The skip test is relative: s.y <= 1e-8 |s| |y|. An absolute 1e-12 skips
+  // almost every update once the steps are small (192 of 200 updates on
+  // LJ13), freezing the Hessian far from the minimum.
+  if (sy <= 1e-8 * NormOf(s) * NormOf(y) || sy <= 0.0) {
     return false;
   }
   std::vector<double> hs(n, 0.0);
@@ -649,9 +655,55 @@ bool Converged(const Measurements& measurements, const Criteria& criteria, bool 
   return stepPass || measurements.maxForce < criteria.maxForce / 100.0;
 }
 
+/// The outcome of one central-difference comparison.
+enum class DirectionalVerdict { kAgree, kDisagree, kUnavailable };
+
+/// The central-difference comparison at one displacement: the finite
+/// difference of the energy along \p direction and whether it agrees with the
+/// gradient's directional derivative. Unavailable when an energy evaluation
+/// fails; the numbers are then left alone.
+DirectionalVerdict DirectionalAgreement(Surface& surface, std::span<const double> coordinates,
+                                        std::span<const double> gradient,
+                                        std::span<const double> direction, double h,
+                                        std::size_t& surfaceCalls, double& analytic,
+                                        double& finiteDifference) {
+  std::vector<double> plus(coordinates.begin(), coordinates.end());
+  std::vector<double> minus(coordinates.begin(), coordinates.end());
+  for (std::size_t i = 0; i < plus.size(); ++i) {
+    plus[i] += h * direction[i];
+    minus[i] -= h * direction[i];
+  }
+  std::string text;
+  SurfacePoint pointPlus;
+  SurfacePoint pointMinus;
+  ++surfaceCalls;
+  if (surface.Evaluate(plus, Request::kEnergy, pointPlus, text) != Status::kOk) {
+    return DirectionalVerdict::kUnavailable;
+  }
+  ++surfaceCalls;
+  if (surface.Evaluate(minus, Request::kEnergy, pointMinus, text) != Status::kOk) {
+    return DirectionalVerdict::kUnavailable;
+  }
+  finiteDifference = (pointPlus.energy - pointMinus.energy) / (2.0 * h);
+  analytic = Dot(gradient, direction);
+  const bool agrees = (finiteDifference == 0.0 && analytic == 0.0) ||
+                      (std::signbit(finiteDifference) == std::signbit(analytic) &&
+                       std::abs(finiteDifference - analytic) <=
+                           0.05 * std::abs(finiteDifference) + 1e-6);
+  return agrees ? DirectionalVerdict::kAgree : DirectionalVerdict::kDisagree;
+}
+
 /// Whether the surface's gradient agrees with a central difference of its
-/// energy along a step. Two energy evaluations, spent only on the failure
-/// path; an evaluation that cannot be made counts as consistent.
+/// energy along a step. Two energy evaluations at h = 1e-3, spent only on the
+/// failure path; when that stencil disagrees, the comparison is confirmed at
+/// h = 1e-4, because the truncation error of a central difference falls with
+/// h squared and the reduced-unit surfaces carry curvatures in the hundreds.
+/// The reported numbers are those of the test that decided: the h = 1e-3
+/// stencil when it agrees or when both disagree, the h = 1e-4 stencil when
+/// only it agrees. A surface that cannot answer the coarse energy evaluations
+/// is unavailable, and the check counts as consistent: the failure path then
+/// reports the trust radius, not a gradient inconsistency (if only the refined
+/// stencil is unavailable, the coarse disagreement stands).
 bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
                       std::span<const double> gradient, std::span<const double> step,
                       std::size_t& surfaceCalls, DirectionalTest& directional,
@@ -664,33 +716,34 @@ bool DirectionalCheck(Surface& surface, std::span<const double> coordinates,
   for (double& value : direction) {
     value /= norm;
   }
-  constexpr double kStep = 1e-3;
-  std::vector<double> plus(coordinates.begin(), coordinates.end());
-  std::vector<double> minus(coordinates.begin(), coordinates.end());
-  for (std::size_t i = 0; i < plus.size(); ++i) {
-    plus[i] += kStep * direction[i];
-    minus[i] -= kStep * direction[i];
-  }
-  std::string text;
-  SurfacePoint pointPlus;
-  SurfacePoint pointMinus;
-  ++surfaceCalls;
-  if (surface.Evaluate(plus, Request::kEnergy, pointPlus, text) != Status::kOk) {
+  double analytic = 0.0;
+  double finiteDifference = 0.0;
+  double stepUsed = 1e-3;
+  const DirectionalVerdict coarse = DirectionalAgreement(surface, coordinates, gradient, direction,
+                                                         1e-3, surfaceCalls, analytic,
+                                                         finiteDifference);
+  if (coarse == DirectionalVerdict::kUnavailable) {
+    directional = DirectionalTest{};
+    directional.consistent = true;
     return true;
   }
-  ++surfaceCalls;
-  if (surface.Evaluate(minus, Request::kEnergy, pointMinus, text) != Status::kOk) {
-    return true;
+  bool consistent = coarse == DirectionalVerdict::kAgree;
+  if (!consistent) {
+    double refinedAnalytic = 0.0;
+    double refinedDifference = 0.0;
+    const DirectionalVerdict refined =
+        DirectionalAgreement(surface, coordinates, gradient, direction, 1e-4, surfaceCalls,
+                             refinedAnalytic, refinedDifference);
+    if (refined == DirectionalVerdict::kAgree) {
+      consistent = true;
+      analytic = refinedAnalytic;
+      finiteDifference = refinedDifference;
+      stepUsed = 1e-4;
+    }
   }
-  const double finiteDifference = (pointPlus.energy - pointMinus.energy) / (2.0 * kStep);
-  const double analytic = Dot(gradient, direction);
-  const bool consistent =
-      (finiteDifference == 0.0 && analytic == 0.0) ||
-      (std::signbit(finiteDifference) == std::signbit(analytic) &&
-       std::abs(finiteDifference - analytic) <= 0.05 * std::abs(finiteDifference) + 1e-6);
   directional.analytic = analytic;
   directional.centralDifference = finiteDifference;
-  directional.step = kStep;
+  directional.step = stepUsed;
   directional.consistent = consistent;
   if (!consistent) {
     message = "the gradient disagrees with a central difference of the energy along the step: "
@@ -793,19 +846,489 @@ Status InternalHessianFromCartesian(const InternalCoordinates& internals,
   return Status::kOk;
 }
 
+// --- The L-BFGS path --------------------------------------------------------
+
+/// Factors a symmetric positive-definite matrix (row-major, n x n) into its
+/// lower Cholesky factor in place; false when it is not positive definite.
+bool CholeskyFactor(std::vector<double>& matrix, std::size_t n) {
+  for (std::size_t j = 0; j < n; ++j) {
+    double diagonal = matrix[j * n + j];
+    for (std::size_t k = 0; k < j; ++k) {
+      diagonal -= matrix[j * n + k] * matrix[j * n + k];
+    }
+    if (!(diagonal > 0.0)) {
+      return false;
+    }
+    const double root = std::sqrt(diagonal);
+    matrix[j * n + j] = root;
+    for (std::size_t i = j + 1; i < n; ++i) {
+      double sum = matrix[i * n + j];
+      for (std::size_t k = 0; k < j; ++k) {
+        sum -= matrix[i * n + k] * matrix[j * n + k];
+      }
+      matrix[i * n + j] = sum / root;
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = i + 1; j < n; ++j) {
+      matrix[i * n + j] = 0.0;
+    }
+  }
+  return true;
+}
+
+/// Solves L L^T x = b in place, with L the lower Cholesky factor (row-major,
+/// n x n) stored in \p lower.
+void CholeskySolve(const std::vector<double>& lower, std::size_t n, std::vector<double>& vector) {
+  for (std::size_t i = 0; i < n; ++i) {
+    double sum = vector[i];
+    for (std::size_t k = 0; k < i; ++k) {
+      sum -= lower[i * n + k] * vector[k];
+    }
+    vector[i] = sum / lower[i * n + i];
+  }
+  for (std::size_t i = n; i-- > 0;) {
+    double sum = vector[i];
+    for (std::size_t k = i + 1; k < n; ++k) {
+      sum -= lower[k * n + i] * vector[k];
+    }
+    vector[i] = sum / lower[i * n + i];
+  }
+}
+
+/// How many leading atoms a constraint uses.
+std::size_t ConstraintAtomCount(ConstraintKind kind) noexcept {
+  switch (kind) {
+    case ConstraintKind::kFrozenAtom:
+      return 1;
+    case ConstraintKind::kDistance:
+      return 2;
+    case ConstraintKind::kAngle:
+      return 3;
+    case ConstraintKind::kDihedral:
+      return 4;
+  }
+  return 1;
+}
+
+/// Evaluates energy and gradient at a Cartesian point and checks that the
+/// answer is usable: finite, complete, and with the right gradient size.
+Status EvaluateCartesian(Surface& surface, std::span<const double> at, std::size_t dimension,
+                         SurfacePoint& point, std::string& message) {
+  point = SurfacePoint{};
+  message.clear();
+  const Status called = surface.Evaluate(at, Request::kEnergy | Request::kGradient, point, message);
+  if (called != Status::kOk) {
+    return called;
+  }
+  if (!std::isfinite(point.energy) ||
+      (HasRequest(point.fulfilled, Request::kGradient) && !AllFinite(point.gradient))) {
+    message = "the surface returned a non-finite energy or gradient";
+    return Status::kSurfaceFailed;
+  }
+  if (!HasRequest(point.fulfilled, Request::kGradient) || point.gradient.size() != dimension) {
+    message = "the surface did not produce the gradient the optimiser needs";
+    return Status::kSurfaceFailed;
+  }
+  return Status::kOk;
+}
+
+/// The Cartesian L-BFGS path: the two-loop recursion with memory m, the
+/// Liu-Nocedal scaling from the newest pair, a curvature-pair test
+/// s.y > 1e-12 |s| |y|, and an Armijo line search with cubic backtracking
+/// (at most ten trials, clipped to [0.1, 0.5] of the trial before). A step is
+/// capped so that no atom moves more than 0.3 Bohr, and the first step (empty
+/// memory) at 0.1 Bohr. Frozen atoms mask the gradient and the step.
+OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start,
+                                 std::span<const int> atomicNumbers, std::size_t atomCount,
+                                 const OptimizerOptions& options) {
+  OptimizationResult result;
+  const std::size_t n = 3 * atomCount;
+  const Criteria criteria =
+      options.profile == Profile::kCustom ? options.custom : CriteriaFor(options.profile);
+  std::vector<double> original(start.begin(), start.end());
+  const auto refuse = [&](Reason reason, const std::string& message) {
+    result.reason = reason;
+    result.status = StatusOf(reason);
+    result.message = message;
+    result.coordinates = original;
+    return result;
+  };
+  if (options.target != Target::kMinimum) {
+    return refuse(Reason::kInvalidInput, "the L-BFGS path finds minima only");
+  }
+  // Constraints: a frozen atom masks its three coordinates; a geometric
+  // constraint is refused by this release.
+  std::vector<bool> frozen(atomCount, false);
+  for (const Constraint& constraint : options.constraints) {
+    const std::size_t used = ConstraintAtomCount(constraint.kind);
+    for (std::size_t i = 0; i < used; ++i) {
+      if (constraint.atoms[i] >= atomCount) {
+        return refuse(Reason::kInvalidInput, "a constraint names an atom outside the geometry");
+      }
+    }
+    if (constraint.kind != ConstraintKind::kFrozenAtom) {
+      return refuse(Reason::kConstraintsUnsupported,
+                    "the L-BFGS path serves frozen atoms only; geometric constraints are refused");
+    }
+    frozen[constraint.atoms[0]] = true;
+  }
+  bool anyFrozen = false;
+  for (bool value : frozen) {
+    anyFrozen = anyFrozen || value;
+  }
+  std::vector<double> mask(n, 1.0);
+  for (std::size_t atom = 0; atom < atomCount; ++atom) {
+    if (frozen[atom]) {
+      mask[3 * atom] = 0.0;
+      mask[3 * atom + 1] = 0.0;
+      mask[3 * atom + 2] = 0.0;
+    }
+  }
+  const bool invariant = options.invariance == Invariance::kRigidBody && !anyFrozen;
+
+  // The start point.
+  std::vector<double> x = original;
+  SurfacePoint point;
+  std::string text;
+  ++result.surfaceCalls;
+  Status status = EvaluateCartesian(surface, x, n, point, text);
+  if (status != Status::kOk) {
+    return refuse(status == Status::kInvalidArgument ? Reason::kInvalidInput : Reason::kSurfaceError,
+                  text);
+  }
+  if (!point.converged) {
+    return refuse(Reason::kStartNotConverged, "the surface did not converge at the start geometry");
+  }
+  std::vector<double> rawGradient = point.gradient;
+  std::vector<double> gradient(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    gradient[i] = rawGradient[i] * mask[i];
+  }
+  // The masked gradient is projected off the rigid-body motions once here and
+  // at every trial point: the two-loop directions and the curvature pairs then
+  // stay in the projected subspace by construction.
+  if (invariant) {
+    const RigidProjector projector(x);
+    projector.Project(gradient);
+  }
+  double energy = point.energy;
+  std::uint64_t fingerprint = point.fingerprint;
+
+  // The opt-in Lindh preconditioner: B^T diag(model) B on the redundant set
+  // at the start geometry, plus the rigid-body projector and 1e-4 I, factored
+  // once. Empty means the identity with the Liu-Nocedal scaling.
+  std::vector<double> cholesky;
+  if (options.lbfgsPreconditioner == LbfgsPreconditioner::kLindh) {
+    if (atomicNumbers.empty()) {
+      return refuse(Reason::kInvalidInput, "the Lindh preconditioner needs atomic numbers");
+    }
+    CoordinateOptions coordinateOptions;
+    coordinateOptions.tric = false;
+    coordinateOptions.bonds = options.bonds;
+    InternalCoordinates internals;
+    std::string message;
+    const Status created =
+        InternalCoordinates::Create(atomicNumbers, x, coordinateOptions, internals, message);
+    if (created != Status::kOk) {
+      return refuse(Reason::kInvalidInput, message);
+    }
+    InternalMetric metric;
+    const Status metricStatus = internals.Metric(x, metric, message);
+    if (metricStatus != Status::kOk) {
+      return refuse(metricStatus == Status::kInvalidArgument ? Reason::kInvalidInput
+                                                             : Reason::kEigenFailure,
+                    message);
+    }
+    const std::size_t primitives = internals.PrimitiveCount();
+    const std::vector<double> model = ModelHessian(internals, atomicNumbers, x);
+    std::vector<double> matrix(n * n, 0.0);
+    for (std::size_t r = 0; r < primitives; ++r) {
+      const double constant = model[r * primitives + r];
+      if (constant == 0.0) {
+        continue;
+      }
+      const double* row = &metric.wilsonB[r * n];
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+          matrix[i * n + j] += constant * row[i] * row[j];
+        }
+      }
+    }
+    if (invariant) {
+      const RigidProjector projector(x);
+      for (const auto& axis : projector.Basis()) {
+        for (std::size_t i = 0; i < n; ++i) {
+          for (std::size_t j = 0; j < n; ++j) {
+            matrix[i * n + j] += axis[i] * axis[j];
+          }
+        }
+      }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      matrix[i * n + i] += 1e-4;
+    }
+    if (!CholeskyFactor(matrix, n)) {
+      return refuse(Reason::kInvalidInput, "the Lindh preconditioner is not positive definite");
+    }
+    cholesky = std::move(matrix);
+  }
+  const auto solve = [&](std::vector<double>& vector) {
+    if (!cholesky.empty()) {
+      CholeskySolve(cholesky, n, vector);
+    }
+  };
+
+  const std::size_t memory = options.lbfgsMemory;
+  std::vector<std::vector<double>> sHistory;
+  std::vector<std::vector<double>> yHistory;
+  std::vector<double> previousStep(n, 0.0);
+  double previousEnergyChange = 0.0;
+  std::size_t consecutiveRejections = 0;
+
+  for (std::size_t iteration = 0; iteration <= options.maxIterations; ++iteration) {
+    const Measurements measurements = Measure(gradient, iteration > 0, previousStep);
+    StepRecord row;
+    row.energy = energy;
+    row.maxForce = measurements.maxForce;
+    row.rmsForce = measurements.rmsForce;
+    row.maxStep = measurements.maxStep;
+    row.rmsStep = measurements.rmsStep;
+    row.actual = previousEnergyChange;
+    row.fingerprint = fingerprint;
+    row.hessianSource = HessianSource::kModel;
+    const std::size_t headIndex = result.trajectory.size();
+    result.trajectory.push_back(row);
+    if (Converged(measurements, criteria, iteration > 0, previousEnergyChange)) {
+      result.status = Status::kOk;
+      result.coordinates = x;
+      result.energy = energy;
+      result.gradient = rawGradient;
+      return result;
+    }
+    if (iteration == options.maxIterations) {
+      result.status = Status::kNotConverged;
+      result.reason = Reason::kStepLimit;
+      result.message = "the iteration budget was spent";
+      result.coordinates = x;
+      result.energy = energy;
+      result.gradient = rawGradient;
+      return result;
+    }
+
+    // The two-loop recursion.
+    std::vector<double> q = gradient;
+    std::vector<double> alphas(sHistory.size(), 0.0);
+    for (std::size_t k = sHistory.size(); k-- > 0;) {
+      const double sy = Dot(sHistory[k], yHistory[k]);
+      const double alpha = Dot(sHistory[k], q) / sy;
+      alphas[k] = alpha;
+      for (std::size_t i = 0; i < n; ++i) {
+        q[i] -= alpha * yHistory[k][i];
+      }
+    }
+    std::vector<double> r = q;
+    solve(r);
+    for (std::size_t i = 0; i < n; ++i) {
+      r[i] *= mask[i];
+    }
+    std::vector<double> p(n, 0.0);
+    if (!sHistory.empty()) {
+      const std::size_t newest = sHistory.size() - 1;
+      std::vector<double> scaledY = yHistory[newest];
+      solve(scaledY);
+      for (std::size_t i = 0; i < n; ++i) {
+        scaledY[i] *= mask[i];
+      }
+      const double yy = Dot(yHistory[newest], scaledY);
+      if (yy > 0.0) {
+        const double gamma = Dot(sHistory[newest], yHistory[newest]) / yy;
+        for (double& value : r) {
+          value *= gamma;
+        }
+      }
+      for (std::size_t k = 0; k < sHistory.size(); ++k) {
+        const double beta = Dot(yHistory[k], r) / Dot(sHistory[k], yHistory[k]);
+        for (std::size_t i = 0; i < n; ++i) {
+          r[i] += sHistory[k][i] * (alphas[k] - beta);
+        }
+      }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      p[i] = -r[i] * mask[i];
+    }
+    if (Dot(p, gradient) >= 0.0) {
+      // Not a descent direction: reset the memory and take the scaled
+      // gradient.
+      sHistory.clear();
+      yHistory.clear();
+      r = gradient;
+      solve(r);
+      for (std::size_t i = 0; i < n; ++i) {
+        p[i] = -r[i] * mask[i];
+      }
+    }
+
+    double amax = 0.0;
+    for (double value : p) {
+      amax = std::max(amax, std::abs(value));
+    }
+    double stepLength = amax > 0.0 ? std::min(1.0, 0.3 / amax) : 1.0;
+    if (sHistory.empty()) {
+      stepLength = std::min(stepLength, 0.1 / std::max(amax, 1e-12));
+    }
+    const double gp = Dot(gradient, p);
+
+    // The Armijo line search with cubic backtracking. Every trial is one
+    // gradient evaluation; a trial that fails the Armijo test is recorded as
+    // a rejected row of its own. Ten failures end the search at the last
+    // trial point, as the unit step was already capped.
+    std::vector<double> xn(n, 0.0);
+    std::vector<double> trialGradient(n, 0.0);
+    SurfacePoint trialPoint;
+    Status lastTrialStatus = Status::kOk;
+    bool lastUsable = false;
+    double lastLength = stepLength;
+    for (int trial = 0; trial < 10; ++trial) {
+      const double trialLength = stepLength;
+      lastLength = trialLength;
+      for (std::size_t i = 0; i < n; ++i) {
+        xn[i] = x[i] + trialLength * p[i];
+      }
+      ++result.surfaceCalls;
+      lastTrialStatus = EvaluateCartesian(surface, xn, n, trialPoint, text);
+      if (lastTrialStatus == Status::kUnsupported) {
+        return refuse(Reason::kSurfaceError, text);
+      }
+      lastUsable = lastTrialStatus == Status::kOk && trialPoint.converged;
+      if (!lastUsable) {
+        ++result.notes.rejectedSteps;
+        ++consecutiveRejections;
+        if (consecutiveRejections >= 3) {
+          return refuse(lastTrialStatus == Status::kOk ? Reason::kSurfaceNotConverged
+                                                       : Reason::kSurfaceError,
+                        lastTrialStatus == Status::kOk
+                            ? "the surface did not converge at three successive trial points"
+                            : text);
+        }
+        stepLength *= 0.5;
+        continue;
+      }
+      consecutiveRejections = 0;
+      for (std::size_t i = 0; i < n; ++i) {
+        trialGradient[i] = trialPoint.gradient[i] * mask[i];
+      }
+      if (invariant) {
+        const RigidProjector projector(xn);
+        projector.Project(trialGradient);
+      }
+      if (trialPoint.energy <= energy + 1e-4 * trialLength * gp) {
+        break;
+      }
+      ++result.notes.rejectedSteps;
+      StepRecord trialRow;
+      trialRow.energy = trialPoint.energy;
+      trialRow.maxForce = 0.0;
+      double trialSquares = 0.0;
+      for (double value : trialGradient) {
+        trialRow.maxForce = std::max(trialRow.maxForce, std::abs(value));
+        trialSquares += value * value;
+      }
+      trialRow.rmsForce = std::sqrt(trialSquares / static_cast<double>(n));
+      trialRow.maxStep = 0.0;
+      trialSquares = 0.0;
+      for (double value : p) {
+        trialRow.maxStep = std::max(trialRow.maxStep, std::abs(trialLength * value));
+        trialSquares += trialLength * value * trialLength * value;
+      }
+      trialRow.rmsStep = std::sqrt(trialSquares / static_cast<double>(n));
+      trialRow.predicted = trialLength * gp;
+      trialRow.actual = trialPoint.energy - energy;
+      trialRow.rejected = true;
+      trialRow.fingerprint = trialPoint.fingerprint;
+      trialRow.hessianSource = HessianSource::kModel;
+      result.trajectory.push_back(trialRow);
+      // The cubic through (0, E, g.p) and (a, E(a), g(a).p), clipped to
+      // [0.1, 0.5] of the trial just taken.
+      const double gpn = Dot(trialGradient, p);
+      const double d1 = gp + gpn - 3.0 * (energy - trialPoint.energy) / trialLength;
+      const double d2 = std::sqrt(std::max(d1 * d1 - gp * gpn, 0.0));
+      const double denominator = gpn - gp + 2.0 * d2;
+      double next = 0.5 * trialLength;
+      if (denominator != 0.0) {
+        next = trialLength - trialLength * (gpn + d2 - d1) / denominator;
+      }
+      stepLength = std::clamp(next, 0.1 * trialLength, 0.5 * trialLength);
+    }
+    if (!lastUsable) {
+      return refuse(lastTrialStatus == Status::kOk ? Reason::kSurfaceNotConverged
+                                                   : Reason::kSurfaceError,
+                    lastTrialStatus == Status::kOk
+                        ? "the surface did not converge at the line search's trial points"
+                        : text);
+    }
+
+    // Accept the last trial point: the curvature pair, then the update.
+    std::vector<double> acceptedStep(n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+      acceptedStep[i] = xn[i] - x[i];
+    }
+    std::vector<double> y(n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+      y[i] = trialGradient[i] - gradient[i];
+    }
+    const double newEnergy = trialPoint.energy;
+    const std::vector<double> newRawGradient = trialPoint.gradient;
+    StepRecord& head = result.trajectory[headIndex];
+    head.predicted = lastLength * gp;
+    head.actual = newEnergy - energy;
+    const double sy = Dot(acceptedStep, y);
+    const bool stored = sy > 1e-12 * NormOf(acceptedStep) * NormOf(y);
+    head.updateSkipped = !stored;
+    if (stored) {
+      sHistory.push_back(acceptedStep);
+      yHistory.push_back(y);
+      if (sHistory.size() > memory) {
+        sHistory.erase(sHistory.begin());
+        yHistory.erase(yHistory.begin());
+      }
+    } else {
+      ++result.notes.skippedUpdates;
+    }
+    previousStep = std::move(acceptedStep);
+    previousEnergyChange = newEnergy - energy;
+    x = xn;
+    energy = newEnergy;
+    rawGradient = newRawGradient;
+    gradient = std::move(trialGradient);
+    fingerprint = trialPoint.fingerprint;
+  }
+  result.status = Status::kNotConverged;
+  result.reason = Reason::kStepLimit;
+  result.message = "the iteration budget was spent";
+  result.coordinates = x;
+  result.energy = energy;
+  result.gradient = rawGradient;
+  return result;
+}
 
 }  // namespace
 
 OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                             std::span<const int> atomicNumbers, const OptimizerOptions& options) {
   OptimizationResult result;
-  const std::size_t atomCount = atomicNumbers.size();
+  std::size_t atomCount = atomicNumbers.size();
+  if (atomCount == 0 && !options.bonds.empty() && start.size() % 3 == 0) {
+    // A surface with no elements: the bond list carries the connectivity.
+    atomCount = start.size() / 3;
+  }
   if (atomCount == 0 || start.size() != 3 * atomCount) {
     result.reason = Reason::kInvalidInput;
     result.status = StatusOf(result.reason);
     result.message = "the start geometry does not match the atom count";
     return result;
   }
+  const bool unitModel = options.modelHessian == ModelHessianKind::kUnit || atomicNumbers.empty();
   const bool saddle = options.target == Target::kTransitionState;
   const bool tric = options.coordinates == Coordinates::kTric;
   const Criteria criteria =
@@ -819,20 +1342,60 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     result.message = "a custom profile needs positive force and step bars";
     return result;
   }
-  if (options.coordinates == Coordinates::kCartesianLbfgs) {
-    result.status = Status::kUnsupported;
-    result.message = "the L-BFGS path is not served yet";
+  const std::size_t dimension = 3 * atomCount;
+  if (!options.initialHessian.empty() && options.initialHessian.size() != dimension * dimension) {
+    result.reason = Reason::kInvalidInput;
+    result.status = StatusOf(result.reason);
+    result.message = "the initial Hessian is not 3N x 3N";
+    result.coordinates = std::vector<double>(start.begin(), start.end());
     return result;
   }
-  if (options.invariance == Invariance::kNone &&
-      options.coordinates != Coordinates::kCartesian) {
+  if (!options.initialHessian.empty() && !AllFinite(options.initialHessian)) {
+    result.reason = Reason::kInvalidInput;
+    result.status = StatusOf(result.reason);
+    result.message = "the initial Hessian is not finite";
+    result.coordinates = std::vector<double>(start.begin(), start.end());
+    return result;
+  }
+  if (options.invariance == Invariance::kNone && options.coordinates != Coordinates::kCartesian &&
+      options.coordinates != Coordinates::kCartesianLbfgs) {
     result.reason = Reason::kNonInvariantInternals;
     result.status = StatusOf(result.reason);
     result.message = "a non-invariant surface allows Cartesian steps only";
     return result;
   }
+  if (options.coordinates == Coordinates::kCartesianLbfgs) {
+    if (!options.initialHessian.empty()) {
+      result.reason = Reason::kInvalidInput;
+      result.status = StatusOf(result.reason);
+      result.message = "the L-BFGS path takes no initial Hessian";
+      result.coordinates = std::vector<double>(start.begin(), start.end());
+      return result;
+    }
+    return OptimizeLbfgs(surface, start, atomicNumbers, atomCount, options);
+  }
+  if (!options.constraints.empty()) {
+    // This release serves frozen atoms on the L-BFGS path only; the RFO
+    // paths and geometric constraints arrive with the constrained step.
+    for (const Constraint& constraint : options.constraints) {
+      const std::size_t used = ConstraintAtomCount(constraint.kind);
+      for (std::size_t i = 0; i < used; ++i) {
+        if (constraint.atoms[i] >= atomCount) {
+          result.reason = Reason::kInvalidInput;
+          result.status = StatusOf(result.reason);
+          result.message = "a constraint names an atom outside the geometry";
+          result.coordinates = std::vector<double>(start.begin(), start.end());
+          return result;
+        }
+      }
+    }
+    result.reason = Reason::kConstraintsUnsupported;
+    result.status = StatusOf(result.reason);
+    result.message = "constraints are served on the L-BFGS path only in this release";
+    result.coordinates = std::vector<double>(start.begin(), start.end());
+    return result;
+  }
 
-  const std::size_t dimension = 3 * atomCount;
   std::vector<double> coordinates(start.begin(), start.end());
   std::string text;
 
@@ -903,6 +1466,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     std::string creationMessage;
     CoordinateOptions coordinateOptions;
     coordinateOptions.tric = tric;
+    coordinateOptions.bonds = options.bonds;
     const Status created =
         InternalCoordinates::Create(atomicNumbers, coordinates, coordinateOptions, internals,
                                     creationMessage);
@@ -915,20 +1479,6 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     }
   }
 
-  if (!options.initialHessian.empty() && options.initialHessian.size() != dimension * dimension) {
-    result.reason = Reason::kInvalidInput;
-    result.status = StatusOf(result.reason);
-    result.message = "the initial Hessian is not 3N x 3N";
-    result.coordinates = coordinates;
-    return result;
-  }
-  if (!options.initialHessian.empty() && !AllFinite(options.initialHessian)) {
-    result.reason = Reason::kInvalidInput;
-    result.status = StatusOf(result.reason);
-    result.message = "the initial Hessian is not finite";
-    result.coordinates = coordinates;
-    return result;
-  }
   std::vector<double> finiteDifferenceStartHessian;
   if (saddle && options.initialHessian.empty()) {
     SurfacePoint hessianPoint;
@@ -964,9 +1514,8 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   const HessianSource startSource = source;
   if (internal) {
     if (startHessian.empty()) {
-      hessian = options.modelHessian == ModelHessianKind::kUnit
-                    ? UnitModelHessian(internals)
-                    : ModelHessian(internals, atomicNumbers, coordinates);
+      hessian = unitModel ? UnitModelHessian(internals)
+                          : ModelHessian(internals, atomicNumbers, coordinates);
     } else {
       std::string transformMessage;
       const Status transformed = InternalHessianFromCartesian(
@@ -982,9 +1531,12 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       }
     }
   } else if (startHessian.empty()) {
+    // The Cartesian start Hessian: the identity under kUnit, and the Lindh
+    // model's constant for a Cartesian primitive (0.05) under kLindh.
     hessian.assign(dimension * dimension, 0.0);
+    const double constant = unitModel ? 1.0 : 0.05;
     for (std::size_t i = 0; i < dimension; ++i) {
-      hessian[i * dimension + i] = 0.5;
+      hessian[i * dimension + i] = constant;
     }
   } else {
     hessian = startHessian;
@@ -1130,6 +1682,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   std::vector<double> previousStep;
   double previousEnergyChange = 0.0;
   std::size_t consecutiveRejections = 0;
+  std::size_t consecutiveBoundRejections = 0;
 
   for (std::size_t iteration = 0; iteration <= options.maxIterations; ++iteration) {
     if (tric) {
@@ -1137,36 +1690,39 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       // coordinate stays near identity, where the exponential map is smooth.
       internals.RefreshReferences(coordinates);
     }
+    // The metric at the current geometry: the step basis, its rank (recorded
+    // on the row) and, for a saddle search, the Hessian's decomposition
+    // before the convergence test, whose negative count is part of the test
+    // and whose followed mode is chosen by overlap with the previous step's.
+    InternalMetric metric;
+    bool haveMetric = false;
+    if (internal) {
+      std::string metricMessage;
+      const Status metricStatus = internals.Metric(coordinates, metric, metricMessage);
+      if (metricStatus != Status::kOk) {
+        result.reason = metricStatus == Status::kInvalidArgument
+                            ? Reason::kInvalidInput
+                            : Reason::kEigenFailure;
+        result.status = StatusOf(result.reason);
+        result.message = metricMessage;
+        result.coordinates = coordinates;
+        result.energy = energy;
+        result.gradient = gradient;
+        return result;
+      }
+      haveMetric = true;
+    }
     std::vector<double> projectedGradient(gradient.begin(), gradient.end());
     if (projectRigid) {
       const RigidProjector projector(coordinates);
       projector.Project(projectedGradient);
     }
     const Measurements measurements = Measure(projectedGradient, iteration > 0, previousStep);
-    // A saddle search decomposes the model Hessian before the convergence
-    // test: the negative count is part of the test and the followed mode is
-    // chosen by overlap with the previous step's.
     std::optional<HessianEigen> saddleEigen;
     std::size_t followedIndex = 0;
-    InternalMetric saddleMetric;
-    bool haveSaddleMetric = false;
     if (saddle) {
       if (internal) {
-        std::string metricMessage;
-        const Status metricStatus = internals.Metric(coordinates, saddleMetric, metricMessage);
-        if (metricStatus != Status::kOk) {
-          result.reason = metricStatus == Status::kInvalidArgument
-                              ? Reason::kInvalidInput
-                              : Reason::kEigenFailure;
-          result.status = StatusOf(result.reason);
-          result.message = metricMessage;
-          result.coordinates = coordinates;
-          result.energy = energy;
-          result.gradient = gradient;
-          return result;
-        }
-        haveSaddleMetric = true;
-        saddleEigen = Decompose(buildDelocalisedHessian(saddleMetric), saddleMetric.activeCount);
+        saddleEigen = Decompose(buildDelocalisedHessian(metric), metric.activeCount);
       } else {
         saddleEigen =
             Decompose(projectRigid ? cartesianStepHessian() : hessian, dimension);
@@ -1180,8 +1736,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         result.gradient = gradient;
         return result;
       }
-      followedIndex =
-          chooseFollowedMode(*saddleEigen, haveSaddleMetric ? &saddleMetric : nullptr);
+      followedIndex = chooseFollowedMode(*saddleEigen, haveMetric ? &metric : nullptr);
     }
     StepRecord row;
     row.energy = energy;
@@ -1193,6 +1748,9 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     row.actual = previousEnergyChange;
     row.fingerprint = fingerprint;
     row.hessianSource = source;
+    if (haveMetric) {
+      row.rank = static_cast<std::uint32_t>(metric.activeCount);
+    }
     if (saddle) {
       row.negativeEigenvalues = saddleEigen ? saddleEigen->negative : 0;
       row.followedMode = followedIndex;
@@ -1351,20 +1909,6 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     std::size_t negative = 0;
     BackTransformReport backTransform;
     if (internal) {
-      InternalMetric metric;
-      std::string metricMessage;
-      const Status metricStatus = internals.Metric(coordinates, metric, metricMessage);
-      if (metricStatus != Status::kOk) {
-        result.reason = metricStatus == Status::kInvalidArgument
-                            ? Reason::kInvalidInput
-                            : Reason::kEigenFailure;
-        result.status = StatusOf(result.reason);
-        result.message = metricMessage;
-        result.coordinates = coordinates;
-        result.energy = energy;
-        result.gradient = gradient;
-        return result;
-      }
       const std::size_t n = internals.PrimitiveCount();
       const std::size_t active = metric.activeCount;
       const std::vector<double> internalGradient =
@@ -1476,6 +2020,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         coordinates[i] -= cartesianStep[i];
       }
       ++consecutiveRejections;
+      consecutiveBoundRejections = 0;
       ++result.notes.rejectedSteps;
       result.trajectory.back().rejected = true;
       result.trajectory.back().predicted = predicted;
@@ -1515,10 +2060,59 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     }
     const double ratio = std::abs(predicted) > 1e-14 ? actual / predicted : 1.0;
     if (!saddle && !gradientOnly && actual > 1e-9 && ratio < 0.0) {
+      // Rule (i): the rejected point's gradient still informs the Hessian,
+      // with the step it was computed for; otherwise a rejected step at the
+      // trust floor is retaken unchanged forever. The curvature pair must
+      // pass the same positivity test as an accepted one.
+      if (internal) {
+        // coordinates holds the trial point here; the old point is one step
+        // back. The rotation references were refreshed at the old point and
+        // serve both metrics within this step.
+        const std::size_t n = internals.PrimitiveCount();
+        std::vector<double> oldCoordinates(dimension, 0.0);
+        for (std::size_t i = 0; i < dimension; ++i) {
+          oldCoordinates[i] = coordinates[i] - cartesianStep[i];
+        }
+        InternalMetric oldMetric;
+        InternalMetric trialMetric;
+        std::string metricMessage;
+        Status metricStatus = internals.Metric(oldCoordinates, oldMetric, metricMessage);
+        if (metricStatus == Status::kOk) {
+          metricStatus = internals.Metric(coordinates, trialMetric, metricMessage);
+        }
+        if (metricStatus == Status::kOk) {
+          const std::vector<double> s =
+              internals.Difference(internals.Values(coordinates), internals.Values(oldCoordinates));
+          const std::vector<double> oldGradient =
+              internals.ToInternalGradient(oldMetric, gradient);
+          const std::vector<double> newGradient =
+              internals.ToInternalGradient(trialMetric, trialPoint.gradient);
+          std::vector<double> y(n, 0.0);
+          for (std::size_t r = 0; r < n; ++r) {
+            y[r] = newGradient[r] - oldGradient[r];
+          }
+          BfgsUpdate(hessian, s, y, n);
+        }
+      } else {
+        std::vector<double> y(dimension, 0.0);
+        for (std::size_t i = 0; i < dimension; ++i) {
+          y[i] = trialPoint.gradient[i] - gradient[i];
+        }
+        BfgsUpdate(hessian, cartesianStep, y, dimension);
+      }
       for (std::size_t i = 0; i < dimension; ++i) {
         coordinates[i] -= cartesianStep[i];
       }
       ++consecutiveRejections;
+      // A rejection counts towards collapse only when the step reached the
+      // trust radius: a radius the step does not touch cannot be the reason
+      // the step failed. A step inside the radius (the augmented-Hessian step
+      // was taken unscaled) breaks the streak.
+      if (stepNorm >= (1.0 - 1e-9) * trustRadius) {
+        ++consecutiveBoundRejections;
+      } else {
+        consecutiveBoundRejections = 0;
+      }
       ++result.notes.rejectedSteps;
       result.trajectory.back().rejected = true;
       result.trajectory.back().predicted = predicted;
@@ -1529,7 +2123,9 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       result.trajectory.back().backTransformFallback = backTransform.fellBackToFirstOrder;
       result.trajectory.back().followedMode = followedIndex;
       trustRadius = std::max(0.25 * stepNorm, options.minTrustRadius);
-      if (consecutiveRejections >= 3 || trustRadius <= options.minTrustRadius) {
+      // Collapse needs both the retry count and the floor: one rejection that
+      // shrinks the radius to its floor is a retry, not a collapse.
+      if (consecutiveBoundRejections >= 3 && trustRadius <= options.minTrustRadius) {
         std::string diagnosis;
         const bool consistent = DirectionalCheck(surface, coordinates, gradient, cartesianStep,
                                                  result.surfaceCalls, result.directional, diagnosis);
@@ -1612,6 +2208,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       ++result.notes.skippedUpdates;
     }
     consecutiveRejections = 0;
+    consecutiveBoundRejections = 0;
     result.trajectory.back().predicted = predicted;
     result.trajectory.back().actual = actual;
     result.trajectory.back().updateSkipped = updateSkipped;
@@ -1634,6 +2231,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       std::string rebuildMessage;
       CoordinateOptions coordinateOptions;
       coordinateOptions.tric = tric;
+      coordinateOptions.bonds = options.bonds;
       if (InternalCoordinates::Create(atomicNumbers, coordinates, coordinateOptions, internals,
                                       rebuildMessage) == Status::kOk) {
         std::vector<double> rebuilt;
@@ -1647,9 +2245,8 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         if (transformed) {
           source = startSource;
         } else {
-          rebuilt = options.modelHessian == ModelHessianKind::kUnit
-                        ? UnitModelHessian(internals)
-                        : ModelHessian(internals, atomicNumbers, coordinates);
+          rebuilt = unitModel ? UnitModelHessian(internals)
+                              : ModelHessian(internals, atomicNumbers, coordinates);
           source = HessianSource::kModel;
         }
         hessian = std::move(rebuilt);

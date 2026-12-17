@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 # Standalone boundary: no dependencies beyond the standard library, no PCH,
 # no foreign targets, paths or types.
-project(procrustics VERSION 0.8.0 LANGUAGES CXX)
+project(procrustics VERSION 0.9.0 LANGUAGES CXX)
 
 if (CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(PROCRUSTICS_TOP_LEVEL ON)
@@ -15,6 +15,10 @@ option(PROCRUSTICS_BUILD_TESTS "Build the procrustics test suite (gtest, FetchCo
 
 # ON by default: a gate that is off until someone opts in is not a gate.
 option(PROCRUSTICS_WERROR "Treat warnings in procrustics's own code as errors" ON)
+
+# The long gates (the SPC/Fw water-cluster rows) are compiled only on request
+# and run in the nightly workflow, never in the default test run.
+option(PROCRUSTICS_LONG_TESTS "Build the long-running gates into the test suite" OFF)
 
 add_library(procrustics
     src/coordinates.cpp
@@ -108,6 +112,8 @@ if (PROCRUSTICS_BUILD_TESTS)
         tests/coordinates_test.cpp
         tests/coordinates_tric_test.cpp
         tests/finite_difference_test.cpp
+        tests/force_fields.cpp
+        tests/force_fields_test.cpp
         tests/model_surfaces.cpp
         tests/model_surfaces_test.cpp
         tests/optimizer_test.cpp
@@ -116,6 +122,9 @@ if (PROCRUSTICS_BUILD_TESTS)
         tests/symmetric_eigen_test.cpp)
     target_include_directories(procrustics-tests PRIVATE tests ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(procrustics-tests PRIVATE procrustics gtest gtest_main)
+    if (PROCRUSTICS_LONG_TESTS)
+        target_compile_definitions(procrustics-tests PRIVATE PROCRUSTICS_LONG_TESTS=1)
+    endif()
 
     include(GoogleTest)
     gtest_discover_tests(procrustics-tests)

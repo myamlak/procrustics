@@ -28,8 +28,8 @@ enum class Coordinates : std::uint8_t {
   kRedundantInternal = 1,
   /// Cartesian steps with the rigid-body motions projected out.
   kCartesian = 2,
-  /// Cartesian L-BFGS with the Liu-Nocedal scaling; refused with
-  /// Status::kUnsupported by this release.
+  /// Cartesian L-BFGS: the two-loop recursion with the Liu-Nocedal scaling,
+  /// an Armijo line search with cubic backtracking, and frozen atoms masked.
   kCartesianLbfgs = 3,
 };
 
@@ -100,8 +100,45 @@ enum class Invariance : std::uint8_t {
 /// Which model Hessian a minimisation starts from.
 /// \ingroup procrustics-optimizer
 enum class ModelHessianKind : std::uint8_t {
-  kLindh = 0, ///< The Lindh 1995 model rows over the primitive set.
-  kUnit = 1, ///< Identity-like model: bond 0.5, angle 0.2, dihedral 0.1, others 0.05.
+  kLindh = 0, ///< The Lindh 1995 model rows over the primitive set; in
+              ///< Cartesian steps the Cartesian-primitive constant, 0.05.
+  kUnit = 1, ///< The kind-free model: bond 0.5, angle and linear bend 0.2,
+             ///< dihedral 0.1, Cartesian and rigid-body coordinates 1.0.
+};
+
+/// Which preconditioner the L-BFGS path applies to its directions.
+/// \ingroup procrustics-optimizer
+enum class LbfgsPreconditioner : std::uint8_t {
+  /// The identity with the Liu-Nocedal scaling, the default.
+  kNone = 0,
+  /// The Lindh Cartesian model Hessian plus 1e-4 I, opt-in: measured slower
+  /// than the identity on water clusters.
+  kLindh = 1,
+};
+
+/// The kinds of constraint a caller can impose.
+/// \ingroup procrustics-optimizer
+enum class ConstraintKind : std::uint8_t {
+  /// A frozen atom: its three Cartesian coordinates stay at the start values.
+  kFrozenAtom = 0,
+  /// A distance between two atoms, in Bohr.
+  kDistance = 1,
+  /// An angle over three atoms (the second is the centre), in radians.
+  kAngle = 2,
+  /// A dihedral over four atoms, in radians.
+  kDihedral = 3,
+};
+
+/// One constraint: a frozen atom or a geometric target.
+/// \ingroup procrustics-optimizer
+struct Constraint {
+  /// What kind of constraint this is.
+  ConstraintKind kind = ConstraintKind::kDistance;
+  /// The atoms it involves: one for kFrozenAtom, two, three or four by kind.
+  std::array<std::uint32_t, 4> atoms{};
+  /// The target, in Bohr or radians; ignored for kFrozenAtom, whose target is
+  /// the start position.
+  double target = 0.0;
 };
 
 /// The failure reason: the coarse Status class, a Reason and a stable id.
@@ -114,7 +151,8 @@ enum class ModelHessianKind : std::uint8_t {
 enum class Reason : std::uint16_t {
   kNone = 0, ///< Converged; no failure.
   kStepLimit = 1, ///< The iteration budget was spent.
-  kTrustCollapse = 2, ///< The trust radius reached its floor with a consistent gradient.
+  kTrustCollapse = 2, ///< Three consecutive rejected steps that reached the trust radius,
+                      ///< with the radius at its floor and a consistent gradient.
   kGradientInconsistent = 3, ///< The gradient disagrees with a central difference of the energy.
   kSurfaceNotConverged = 4, ///< The surface did not converge at successive trial points.
   kSurfaceError = 5, ///< The surface failed, or did not produce what it promised.
@@ -153,8 +191,10 @@ inline constexpr std::uint32_t kReasonTableVersion = 1;
 struct DirectionalTest {
   double analytic = 0.0; ///< g . p, Eh/Bohr.
   double centralDifference = 0.0; ///< The central difference of the energy along p, Eh/Bohr.
-  double step = 1e-3; ///< The displacement used, Bohr.
-  bool consistent = false; ///< Whether the two agree.
+  double step = 1e-3; ///< The displacement of the deciding stencil, Bohr: 1e-3, or 1e-4
+                      ///< when the coarser stencil's truncation was too large to judge.
+  bool consistent = false; ///< Whether the two agree; true also when the surface could not
+                           ///< answer the diagnostic energy evaluations (the numbers stay zero).
 };
 
 /// Non-fatal events counted in the record; never a Reason. Counters a release
@@ -173,11 +213,14 @@ struct Notes {
 /// One row per point the optimiser evaluated and stepped from.
 ///
 /// A row carries the point's energy and convergence measurements and the step
-/// taken from it. A rejected attempt has no row of its own: the rejection is
-/// marked on the row it started from (rejected true), with the trial's
-/// predicted and actual energy changes, and the retry continues from that same
-/// point at a smaller trust radius. The back-transformation fields say how the
-/// step was realised in Cartesian coordinates.
+/// taken from it. On the RFO paths a rejected attempt has no row of its own:
+/// the rejection is marked on the row it started from (rejected true), with
+/// the trial's predicted and actual energy changes, and the retry continues
+/// from that same point at a smaller trust radius. On the L-BFGS path each
+/// trial point of the line search that fails the Armijo test is a row of its
+/// own with rejected true and the trial point's energy, and the predicted
+/// field is the linear model decrease at that trial. The back-transformation
+/// fields say how the step was realised in Cartesian coordinates.
 /// \ingroup procrustics-optimizer
 struct StepRecord {
   double energy = 0.0; ///< Energy at the point, Hartree.
@@ -235,14 +278,31 @@ struct OptimizerOptions {
   Criteria custom{};
   /// Whether the surface is invariant under rigid-body motions.
   Invariance invariance = Invariance::kRigidBody;
-  /// Which model Hessian a minimisation starts from when the caller supplies none.
+  /// Which model Hessian an RFO minimisation starts from when the caller
+  /// supplies none; the L-BFGS path starts from the scaled identity or its
+  /// preconditioner instead.
   ModelHessianKind modelHessian = ModelHessianKind::kLindh;
-  /// An initial Cartesian Hessian, 3N x 3N row-major in Eh/Bohr^2; empty
-  /// means the model Hessian (or the identity in Cartesian steps).
+  /// An initial Cartesian Hessian, 3N x 3N row-major in Eh/Bohr^2, for the
+  /// RFO paths; the L-BFGS path refuses one with Reason::kInvalidInput. Empty
+  /// means the model Hessian: kLindh gives the Lindh rows in internal
+  /// coordinates and 0.05 I in Cartesian steps, kUnit the kind-free model
+  /// (the identity in Cartesian steps).
   std::vector<double> initialHessian;
+  /// Explicit bond list for the internal coordinate sets, as (atom, atom)
+  /// pairs; empty means the covalent-radius rule. With a bond list and an
+  /// empty atomic-number list (a surface with no elements), the unit model
+  /// Hessian is used.
+  std::vector<std::array<std::uint32_t, 2>> bonds;
+  /// The constraints. This release serves frozen atoms on the L-BFGS path
+  /// only, by masking the gradient and the step; any constraint on the RFO
+  /// paths, and any geometric constraint on any path, is refused with
+  /// Reason::kConstraintsUnsupported.
+  std::vector<Constraint> constraints;
+  /// The preconditioner of the L-BFGS path; unused elsewhere.
+  LbfgsPreconditioner lbfgsPreconditioner = LbfgsPreconditioner::kNone;
   /// The iteration budget.
   std::size_t maxIterations = 200;
-  /// The initial trust radius, in the step coordinate's norm.
+  /// The initial trust radius, in the step coordinate's norm; RFO paths only.
   double trustRadius = 0.3;
   /// The largest trust radius the rules may grow to.
   double maxTrustRadius = 1.0;
@@ -259,9 +319,17 @@ struct OptimizerOptions {
 ///
 /// Restricted-step rational function optimisation (RFO) with BFGS updates in
 /// delocalised redundant internal coordinates by default, and the same step
-/// with the rigid-body motions projected out in Cartesian coordinates. The
-/// convergence test is on the projected Cartesian gradient and the Cartesian
-/// step, so the result is coordinate-system independent.
+/// with the rigid-body motions projected out in Cartesian coordinates. On
+/// request, Cartesian L-BFGS runs instead: the two-loop recursion with memory
+/// m, the Liu-Nocedal scaling and an Armijo line search with cubic
+/// backtracking. The convergence test is on the projected Cartesian gradient
+/// and the Cartesian step, so the result is coordinate-system independent.
+///
+/// A ratio-test rejection counts towards Reason::kTrustCollapse only when the
+/// step reached the trust radius: a radius the step does not touch cannot be
+/// the reason the step failed. Three consecutive such rejections with the
+/// radius at its floor end the run in that reason; a rejection of a step
+/// inside the radius restarts the count.
 ///
 /// \param surface What answers energies and gradients. It is evaluated at the
 /// start and once per trial step; a trial whose computation did not converge
