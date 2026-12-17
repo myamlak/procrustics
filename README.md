@@ -23,14 +23,17 @@ caller's atom order is never permuted.
   translation–rotation internal coordinates (TRIC), which add per-fragment
   rigid-body coordinates on top of the valence primitives. The step coordinate
   system is `Coordinates::kTric` (default), `kRedundantInternal` or
-  `kCartesian`.
+  `kCartesian`, and `kCartesianLbfgs` selects the Cartesian L-BFGS path.
 - **Geometry optimisation** — restricted-step rational function optimisation
-  (RFO) with BFGS updates and trust-radius control; minima and first-order
-  transition-state searches (the latter from a start Hessian with a negative
-  eigenvalue, or a finite-difference Hessian built from the surface's
-  gradients when none is supplied); named convergence profiles (loose,
-  default, tight, very tight or custom) and a complete optimisation record
-  (`OptimizationResult`) with per-step data, reasons and counters.
+  (RFO) with BFGS updates and trust-radius control; Cartesian L-BFGS
+  (`kCartesianLbfgs`, the two-loop recursion with an Armijo line search, the
+  Liu–Nocedal scaling and an optional Lindh preconditioner) with frozen atoms
+  masked from the step; minima and first-order transition-state searches (the
+  latter from a start Hessian with a negative eigenvalue, or a
+  finite-difference Hessian built from the surface's gradients when none is
+  supplied); named convergence profiles (loose, default, tight, very tight or
+  custom) and a complete optimisation record (`OptimizationResult`) with
+  per-step data, reasons and counters.
 - **Finite-difference surfaces** — `FiniteDifferenceSurface` wraps a surface
   that answers energies and gradients and serves second derivatives by
   central differences of the gradient with a configurable step.
