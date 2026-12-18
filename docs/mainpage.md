@@ -2,7 +2,8 @@
 
 A standalone C++23 library for molecular geometry optimisation: internal
 coordinates, restricted-step minimisation, Cartesian L-BFGS, constraints,
-first-order saddle searches and finite-difference surfaces.
+first-order saddle searches, finite-difference surfaces, harmonic analysis and
+thermochemistry.
 
 The library is independent of any electronic-structure program. It knows
 only the surface seam declared here: a caller supplies energies, gradients
@@ -31,10 +32,16 @@ on it.
 - **Finite-difference surfaces** — central differences of another surface's
   gradients, marked `HessianSource::kFiniteDifference` and counted in
   `InnerGradientCalls()`.
+- **Harmonic analysis and anharmonic constants** — mass-weighted projection of
+  a Cartesian Hessian into frequencies, normal modes, principal moments and
+  rotational constants, and semi-numerical cubic and semi-diagonal quartic
+  force constants from surface Hessians along the normal modes.
+- **Thermochemistry** — RRHO partition functions for nonlinear, linear and
+  monatomic species with a symmetry number, electronic degeneracy, 1 bar
+  default pressure and optional quasi-RRHO vibrational entropy.
 
-Vibrational analysis (frequencies, thermochemistry and vibrational perturbation
-theory) and intrinsic reaction coordinate following are not part of this
-release.
+Vibrational perturbation theory (VPT2 and GVPT2) and intrinsic reaction
+coordinate following are not part of this release.
 
 ## Units and layout
 
@@ -42,6 +49,12 @@ Cartesian coordinates are in Bohr, atom-major: entry 3*i + d is direction d
 of atom i, and the caller's atom order is never permuted. Energies are in
 Hartree, gradients in Hartree/Bohr, Hessians in Hartree/Bohr^2, distances in
 Bohr and angles in radians.
+
+## Migrating from 0.12.0
+
+Version 0.13.0 adds `procrustics/harmonic.hpp` and
+`procrustics/thermochemistry.hpp`, the new reason `Reason::kThermoImaginaryMode`
+and reason table version 2. See the README's migration section for details.
 
 ## Migrating from 0.11.0
 
@@ -73,6 +86,14 @@ matrix, the metric, the back-transformation and second derivatives.
 @defgroup procrustics-optimizer Geometry optimisation
 @brief The RFO and L-BFGS optimisers, constraints, transition-state searches,
 finite-difference surfaces, convergence profiles and result records.
+
+@defgroup procrustics-vibrations Harmonic analysis and force constants
+@brief Mass-weighted normal modes, frequencies, rotational constants and
+semi-numerical cubic and quartic force constants.
+
+@defgroup procrustics-thermochemistry Thermochemistry
+@brief RRHO partition functions, standard thermodynamic functions, symmetry
+numbers and the optional quasi-RRHO vibrational entropy.
 
 ## Versioning
 

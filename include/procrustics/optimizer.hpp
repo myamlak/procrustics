@@ -184,6 +184,7 @@ enum class Reason : std::uint16_t {
   kInvalidInput = 14, ///< Sizes, atoms or options are inconsistent.
   kInvalidStart = 15, ///< The start point cannot support the search (no curvature to follow).
   kEigenFailure = 16, ///< A step's eigen-decomposition did not converge on finite inputs.
+  kThermoImaginaryMode = 17, ///< Thermochemistry was asked for a geometry with an imaginary mode.
 };
 
 /// The stable id of a reason: procrustics.v1.\<area>.\<name>, or an empty string
@@ -195,7 +196,7 @@ enum class Reason : std::uint16_t {
 
 /// The table version the ids belong to.
 /// \ingroup procrustics-optimizer
-inline constexpr std::uint32_t kReasonTableVersion = 1;
+inline constexpr std::uint32_t kReasonTableVersion = 2;
 
 /// The Status class a reason reports.
 /// \param reason The reason.

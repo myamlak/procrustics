@@ -72,6 +72,8 @@ const char* ReasonId(Reason reason) noexcept {
       return "procrustics.v1.minimize.invalid-start";
     case Reason::kEigenFailure:
       return "procrustics.v1.minimize.eigen-failure";
+    case Reason::kThermoImaginaryMode:
+      return "procrustics.v1.thermo.imaginary-mode";
   }
   return "";
 }
@@ -96,6 +98,7 @@ Status StatusOf(Reason reason) noexcept {
     case Reason::kNonInvariantInternals:
     case Reason::kInvalidInput:
     case Reason::kInvalidStart:
+    case Reason::kThermoImaginaryMode:
       return Status::kInvalidArgument;
     case Reason::kTransitionStateUnsupported:
     case Reason::kConstraintsUnsupported:
