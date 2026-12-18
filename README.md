@@ -1,86 +1,185 @@
 # procrustics
 
-A standalone C++23 library for molecular geometry optimisation. It provides the
-coordinate systems, optimisers, transition-state searches and finite-difference
-surfaces a geometry optimisation needs, without depending on any
-electronic-structure program: the caller supplies energies, gradients and
-Hessians through one seam, and the library computes coordinates, steps and
-records from them.
+A standalone C++23 library for molecular geometry optimisation: internal
+coordinates, restricted-step minimisation, Cartesian L-BFGS and first-order
+saddle searches. It knows only one thing about the program that uses it: the
+`procrustics::Surface` seam through which energies, gradients and Hessians
+arrive at Cartesian geometries. There are no dependencies beyond the standard
+library, and it deliberately does not know about basis sets, density matrices
+or wavefunctions.
 
-The library knows only the `procrustics::Surface` interface. A host program
-adapts itself in a single thin class; the library never depends on it. Units
-and layout are fixed at every entry point: Cartesian coordinates in Bohr,
-energies in Hartree, gradients in Hartree/Bohr, Hessians in Hartree/Bohr²,
-atom-major ordering (entry `3*i + d` is direction `d` of atom `i`), and the
-caller's atom order is never permuted.
-
-## What it provides
-
-- **Internal coordinates** — redundant primitive internal coordinates (bonds
-  from the covalent-radius rule, auxiliary inter-fragment bonds, valence angles
-  with a smooth linear-bend pair above 175°, dihedrals), with the Wilson
-  B matrix, the metric and the back-transformation; and
-  translation–rotation internal coordinates (TRIC), which add per-fragment
-  rigid-body coordinates on top of the valence primitives. The step coordinate
-  system is `Coordinates::kTric` (default), `kRedundantInternal` or
-  `kCartesian`, and `kCartesianLbfgs` selects the Cartesian L-BFGS path.
-- **Geometry optimisation** — restricted-step rational function optimisation
-  (RFO) with BFGS updates and trust-radius control; frozen atoms and distance,
-  angle and dihedral constraints on the RFO paths; Cartesian L-BFGS
-  (`kCartesianLbfgs`, the two-loop recursion with an Armijo line search, the
-  Liu–Nocedal scaling and an optional Lindh preconditioner) with frozen atoms
-  masked from the step; minima and first-order transition-state searches (the
-  latter from a start Hessian with a negative eigenvalue, or a
-  finite-difference Hessian built from the surface's gradients when none is
-  supplied); named convergence profiles (loose, default, tight, very tight or
-  custom) and a complete optimisation record (`OptimizationResult`) with
-  per-step data, reasons and counters.
+- **Internal coordinates** — redundant primitive internals: bonds from the
+  covalent-radius rule plus auxiliary inter-fragment bonds, valence angles
+  with a smooth linear-bend pair above 175°, and dihedrals.
+  Translation-rotation internal coordinates (TRIC) add per-fragment rigid-body
+  coordinates on top of the valence primitives. The builder takes an explicit
+  bond list; the library exposes the Wilson B matrix, the metric, the
+  back-transformation and analytic second derivatives for the initial-Hessian
+  transform. The step coordinate system is `Coordinates::kTric` (the default),
+  `kRedundantInternal`, `kCartesian` or `kCartesianLbfgs`.
+- **Optimisation** — restricted-step rational function optimisation (RFO) with
+  BFGS updates in TRIC, redundant internal or Cartesian coordinates; named
+  convergence profiles (loose, default, tight, very tight or custom; tight is
+  the default); Lindh or unit model Hessians (Lindh is the default); and an
+  initial Cartesian Hessian on the RFO paths. Cartesian L-BFGS adds
+  Liu–Nocedal scaling, an Armijo line search with cubic backtracking, frozen
+  atoms masked from the step and an opt-in Lindh preconditioner. Minima and
+  first-order transition states (`Target::kTransitionState`) are both served;
+  a transition-state search follows a negative curvature from the start
+  Hessian, or from a finite-difference Hessian built from the surface's
+  gradients when none is supplied.
+- **Constraints** — frozen atoms and distance, angle and dihedral constraints
+  on the RFO minima. A dependent, infeasible or degenerate constraint set ends
+  the run with a named reason; the result carries the constraint forces. A
+  transition-state search refuses constraints, and L-BFGS serves frozen atoms
+  only.
 - **Finite-difference surfaces** — `FiniteDifferenceSurface` wraps a surface
-  that answers energies and gradients and serves second derivatives by
-  central differences of the gradient with a configurable step.
+  that answers energies and gradients and serves a Hessian by central
+  differences of its gradients (step `1e-3` Bohr by default), marked with
+  `HessianSource::kFiniteDifference` and counted in `InnerGradientCalls()`.
 
-The current release covers coordinates and optimisation. Vibrational analysis
-(frequencies, thermochemistry and vibrational perturbation theory) is not yet
-part of this library.
+**Full API documentation: <https://myamlak.github.io/procrustics/>**
 
-## Build and test
-
-Requirements: CMake 3.25 or newer and a C++23 compiler (MSVC, GCC, or Clang).
-There are no dependencies beyond the standard library. The test suite fetches
-GoogleTest 1.17.0 through CMake's FetchContent, so the first configure needs
-network access.
+## Quick start
 
 ```sh
+git clone https://github.com/myamlak/procrustics.git
+cd procrustics
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Please run the suite in Debug as well before opening a pull request. With
-Doxygen installed, `cmake --build build --target procrustics-docs` builds the
-API reference and fails on any warning. The long gates (the SPC/Fw
-water-cluster rows) are built with `-DPROCRUSTICS_LONG_TESTS=ON` and run in
-the nightly workflow.
+Requirements: CMake 3.25 or newer and a C++23 compiler (MSVC, GCC or Clang).
+The test suite fetches GoogleTest 1.17.0 through CMake's FetchContent, so the
+first configure needs network access. With Doxygen installed,
+`cmake --build build --target procrustics-docs` builds the API reference and
+fails on any warning. The long gates (the SPC/Fw water-cluster rows) are built
+with `-DPROCRUSTICS_LONG_TESTS=ON` and run in the nightly workflow.
 
-## Install and consume
+## Using the library
+
+Implement the surface seam, then call `Optimize`. This example minimises a
+Morse diatomic; the surface answers energy and gradient, and the library
+supplies the coordinates, model Hessian and step control.
+
+```cpp
+#include "procrustics/optimizer.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <span>
+#include <string>
+#include <vector>
+
+class MorseSurface final : public procrustics::Surface {
+ public:
+  procrustics::Status Evaluate(std::span<const double> coordinates,
+                               procrustics::Request request,
+                               procrustics::SurfacePoint& point,
+                               std::string& message) override {
+    point = procrustics::SurfacePoint{};
+    message.clear();
+    if (coordinates.size() != 6) {
+      message = "this surface holds two atoms";
+      return procrustics::Status::kInvalidArgument;
+    }
+    if (!procrustics::HasRequest(request, procrustics::Request::kEnergy)) {
+      message = "this surface serves energies and gradients";
+      return procrustics::Status::kUnsupported;
+    }
+    const double dx = coordinates[3] - coordinates[0];
+    const double dy = coordinates[4] - coordinates[1];
+    const double dz = coordinates[5] - coordinates[2];
+    const double r = std::sqrt(dx * dx + dy * dy + dz * dz);
+    constexpr double kD = 0.5;   // dissociation energy, Hartree
+    constexpr double kA = 1.0;   // width, Bohr^-1
+    constexpr double kR0 = 1.4;  // equilibrium distance, Bohr
+    const double decay = std::exp(-kA * (r - kR0));
+    point.energy = kD * (1.0 - decay) * (1.0 - decay) - kD;
+    point.fulfilled = procrustics::Request::kEnergy;
+    point.converged = true;
+    if (procrustics::HasRequest(request, procrustics::Request::kGradient)) {
+      const double radial = 2.0 * kD * kA * decay * (1.0 - decay) / r;
+      point.gradient = {-radial * dx, -radial * dy, -radial * dz,
+                        radial * dx,  radial * dy,  radial * dz};
+      point.fulfilled = point.fulfilled | procrustics::Request::kGradient;
+    }
+    return procrustics::Status::kOk;
+  }
+};
+
+int main() {
+  MorseSurface surface;
+  const std::vector<double> start = {0.0, 0.0, 0.0, 0.0, 0.0, 1.0};
+  const std::vector<int> atoms = {1, 1};
+  procrustics::OptimizerOptions options;
+  const procrustics::OptimizationResult result =
+      procrustics::Optimize(surface, start, atoms, options);
+  if (result.status != procrustics::Status::kOk) {
+    std::printf("optimisation failed: %s\n", result.message.c_str());
+    return 1;
+  }
+  const double dx = result.coordinates[3] - result.coordinates[0];
+  const double dy = result.coordinates[4] - result.coordinates[1];
+  const double dz = result.coordinates[5] - result.coordinates[2];
+  const double bond = std::sqrt(dx * dx + dy * dy + dz * dz);
+  std::printf("%s: energy %.10f Eh, bond %.10f Bohr, %zu steps\n",
+              procrustics::StatusName(result.status), result.energy, bond,
+              result.trajectory.size() - 1);
+  return 0;
+}
+```
+
+It prints:
+
+```text
+ok: energy -0.5000000000 Eh, bond 1.3999999981 Bohr, 6 steps
+```
+
+Coordinates are Cartesian in Bohr, atom-major (entry `3*i + d` is direction
+`d` of atom `i`), and the caller's atom order is never permuted. Energies are
+in Hartree, gradients in Hartree/Bohr, Hessians in Hartree/Bohr², distances
+in Bohr and angles in radians.
+
+The result carries `status`, `reason`, `message`, the final `coordinates`,
+`energy` and `gradient`, `constraintForces`, the full `trajectory` of
+`StepRecord` entries, the directional test, `notes` counters and the
+`surfaceCalls` count. Every `Reason` has a stable id from `ReasonId()`.
+
+## Consuming it from CMake
+
+Install the package and use `find_package`:
 
 ```sh
 cmake --install build --prefix <prefix>
 ```
 
-A consumer then finds the package with `find_package(procrustics REQUIRED)`
-and links `procrustics::procrustics`. The CMake package also works when the
-tree is vendored with `add_subdirectory`; the test suite is off by default in
-that case. `tools/consumer` is a worked example, built against an installed
-prefix in CI.
+```cmake
+find_package(procrustics REQUIRED)
+target_link_libraries(myapp PRIVATE procrustics::procrustics)
+```
+
+The target requires C++23 and carries its own include directory. The tree also
+works when vendored with `add_subdirectory` or FetchContent; the test suite is
+off by default in that case. `tools/consumer` is a worked example, built
+against an installed prefix in CI.
+
+## Current scope
+
+This release covers coordinates, optimisation and finite-difference surfaces.
+Vibrational analysis (harmonic frequencies, thermochemistry and vibrational
+perturbation theory) and intrinsic reaction coordinate following are not part
+of this release.
 
 ## Contributing
 
-See `CONTRIBUTING.md` for the ground rules (errors as values, implement from
-the published algorithm, state the evidence, do not weaken a gate) and the
-style rules.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the ground rules (errors as
+values, implement from the published algorithm, state the evidence, do not
+weaken a gate) and the style rules.
 
 ## Licence
 
-BSD-3-Clause — see `LICENSE`. The rotation oracle tables in the test suite are
-generated with geomeTRIC — see `THIRD_PARTY_NOTICES.md`.
+BSD-3-Clause — see [`LICENSE`](LICENSE). The rotation oracle tables in the
+test suite are generated with geomeTRIC — see
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
