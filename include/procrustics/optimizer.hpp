@@ -142,6 +142,21 @@ struct Constraint {
   double target = 0.0;
 };
 
+/// One caller-supplied symmetry operation.
+///
+/// The caller supplies the operations of the full point group, the identity
+/// included; the library never finds a group, an axis or a permutation. The
+/// rotation is row-major 3x3, proper or improper, about the origin; the
+/// permutation has one entry per atom and is fixed by the convention
+/// R x_i = x_{permutation[i]} at the symmetric geometry.
+/// \ingroup procrustics-optimizer
+struct SymmetryOperation {
+  /// The 3x3 matrix, row-major.
+  std::array<double, 9> rotation{};
+  /// Atom permutation: R x_i = x_{permutation[i]} at the symmetric geometry.
+  std::vector<std::uint32_t> permutation;
+};
+
 /// The failure reason: the coarse Status class, a Reason and a stable id.
 ///
 /// Values are never renumbered or reused; new ones are appended. The id is
@@ -235,7 +250,8 @@ struct StepRecord {
   double actual = 0.0; ///< The energy change the step produced, Hartree; on a rejected
                         ///< attempt, the trial's change.
   double constraintResidual = 0.0; ///< The largest constraint residual; 0 without constraints.
-  double symmetryCorrection = 0.0; ///< The largest correction the symmetry projection made.
+  double symmetryCorrection = 0.0; ///< The largest correction the symmetry projection made to
+                                   ///< the step from this point, Bohr.
   bool rejected = false; ///< The step taken from this point was rejected and retaken.
   bool updateSkipped = false; ///< The Hessian update was skipped (the curvature pair failed).
   bool gradientOnly = false; ///< The ratio test was skipped below the energy-noise floor.
@@ -287,6 +303,27 @@ struct OptimizationResult {
   Notes notes; ///< The non-fatal event counters.
   /// The counted cost: every Surface::Evaluate call on the caller's surface.
   std::size_t surfaceCalls = 0;
+  /// Largest coordinate move of the start symmetrisation, Bohr; 0 without
+  /// symmetry operations.
+  double symmetryStartDisplacement = 0.0;
+  /// Euclidean norm of g - P g at the start gradient, where P is the symmetry
+  /// projector; 0 without symmetry operations.
+  double symmetryStartGradientAsymmetry = 0.0;
+  /// Largest correction the step projections made over the run, Bohr; 0
+  /// without symmetry operations.
+  double symmetryMaxStepCorrection = 0.0;
+  /// The number of symmetry operations supplied; 0 without symmetry.
+  std::size_t symmetryGroupOrder = 0;
+  /// Whether the supplied operations closed under composition; true without
+  /// symmetry or when they close.
+  bool symmetryClosed = true;
+  /// The angle in radians of the best-fit proper rotation of the final
+  /// geometry onto the start geometry (unweighted Kabsch).
+  double finalRotationAngle = 0.0;
+  /// The translation, Bohr, of the best-fit rigid motion R x + t of the final
+  /// geometry onto the start geometry (unweighted Kabsch); empty when there is
+  /// no geometry to compare.
+  std::vector<double> finalTranslation;
 };
 
 /// What the minimiser may be told to do.
@@ -323,6 +360,16 @@ struct OptimizerOptions {
   /// constraint on a transition-state search, is refused with
   /// Reason::kConstraintsUnsupported.
   std::vector<Constraint> constraints;
+  /// The caller's symmetry operations, the identity included; empty means no
+  /// symmetry. The library checks closure and the start's invariance, projects
+  /// every gradient and every Cartesian step onto the invariant subspace, and
+  /// checks that the operations map frozen atoms to frozen atoms and each
+  /// constraint to a constraint of the same kind and target. The same seam is
+  /// applied on the L-BFGS path.
+  std::vector<SymmetryOperation> symmetry;
+  /// The largest move of a start geometry under the symmetry projection before
+  /// the run is refused with Reason::kSymmetryInconsistent, in Bohr.
+  double symmetryTolerance = 0.1;
   /// The preconditioner of the L-BFGS path; unused elsewhere.
   LbfgsPreconditioner lbfgsPreconditioner = LbfgsPreconditioner::kNone;
   /// The iteration budget.
@@ -373,6 +420,18 @@ struct OptimizerOptions {
 /// that would carry it there ends the run in the same reason. A singular Gram
 /// matrix during the run above a 1e-6 residual, or a residual that stalls, is
 /// reported as Reason::kConstraintInfeasible.
+///
+/// Symmetry operations are checked for closure and a valid permutation at
+/// entry; the start geometry is symmetrised and refused with
+/// Reason::kSymmetryInconsistent when the symmetrisation moves it by more than
+/// symmetryTolerance, the frozen and constraint sets must map onto themselves
+/// under every operation, and the start gradient asymmetry ||g - P g|| is
+/// refused in the same reason above 1e-6 of the gradient norm plus 1e-10.
+/// Every gradient and every Cartesian step is projected onto the invariant
+/// subspace; the start displacement, the Euclidean norm of the start gradient
+/// asymmetry, the largest step correction, the group order, the closure flag
+/// and the best-fit rigid motion of the final geometry relative to the start
+/// are recorded.
 ///
 /// \param surface What answers energies and gradients. It is evaluated at the
 /// start and once per trial step; a trial whose computation did not converge

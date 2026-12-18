@@ -63,7 +63,9 @@ std::vector<double> WaterStart();
 /// angles, twofold torsions, and weak harmonic springs between every
 /// non-bonded pair at the exact distances so the planar hexagon has no soft
 /// modes.
-ValenceForceField BenzeneForceField();
+/// \param c0h6RangeScale Factor on the Morse range parameter of the C0-H6
+/// bond; 1.0 is the symmetric force field, 1.01 breaks D6h in one C-H bond.
+ValenceForceField BenzeneForceField(double c0h6RangeScale = 1.0);
 
 /// The exact D6h hexagon of the benzene force field, in Bohr: C-C 2.64, C-H
 /// 2.05, atoms C0..C5 then H6..H11.

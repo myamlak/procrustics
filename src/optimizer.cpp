@@ -1202,6 +1202,298 @@ Status EvaluateCartesian(Surface& surface, std::span<const double> at, std::size
   return Status::kOk;
 }
 
+/// The symmetry seam: closure and image checks, the configuration projector
+/// (1/|G|) sum_g R_g v_{pi_g^-1}, and the symmetrised start.
+struct SymmetrySeam {
+  bool active = false;
+  bool closed = true;
+  std::size_t atomCount = 0;
+  std::vector<SymmetryOperation> operations;
+
+  /// Validates the operations (finite orthogonal rotations within 1e-10,
+  /// bijective permutations, and closure with matrices within 1e-10 and
+  /// permutations exactly equal).
+  bool Prepare(const std::vector<SymmetryOperation>& input, std::size_t atoms,
+               std::string& message) {
+    operations.clear();
+    active = !input.empty();
+    closed = true;
+    atomCount = atoms;
+    if (!active) {
+      return true;
+    }
+    operations = input;
+    for (const SymmetryOperation& operation : operations) {
+      for (double value : operation.rotation) {
+        if (!std::isfinite(value)) {
+          closed = false;
+          message = "a symmetry rotation is not finite";
+          return false;
+        }
+      }
+      if (operation.permutation.size() != atomCount) {
+        closed = false;
+        message = "a symmetry permutation has the wrong atom count";
+        return false;
+      }
+      std::vector<bool> seen(atomCount, false);
+      for (std::uint32_t image : operation.permutation) {
+        if (image >= atomCount || seen[image]) {
+          closed = false;
+          message = "a symmetry permutation is not a bijection";
+          return false;
+        }
+        seen[image] = true;
+      }
+      double orthogonality = 0.0;
+      for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+          double sum = 0.0;
+          for (int inner = 0; inner < 3; ++inner) {
+            sum += operation.rotation[3 * inner + row] *
+                   operation.rotation[3 * inner + column];
+          }
+          const double identity = row == column ? 1.0 : 0.0;
+          orthogonality = std::max(orthogonality, std::abs(sum - identity));
+        }
+      }
+      if (orthogonality > 1e-10) {
+        closed = false;
+        message = "a symmetry rotation is not orthogonal";
+        return false;
+      }
+    }
+    for (const SymmetryOperation& left : operations) {
+      for (const SymmetryOperation& right : operations) {
+        std::array<double, 9> product{};
+        for (int row = 0; row < 3; ++row) {
+          for (int column = 0; column < 3; ++column) {
+            double sum = 0.0;
+            for (int inner = 0; inner < 3; ++inner) {
+              sum += left.rotation[3 * row + inner] * right.rotation[3 * inner + column];
+            }
+            product[3 * row + column] = sum;
+          }
+        }
+        std::vector<std::uint32_t> permutation(atomCount);
+        for (std::size_t atom = 0; atom < atomCount; ++atom) {
+          permutation[atom] = left.permutation[right.permutation[atom]];
+        }
+        bool found = false;
+        for (const SymmetryOperation& candidate : operations) {
+          if (candidate.permutation != permutation) {
+            continue;
+          }
+          double difference = 0.0;
+          for (std::size_t entry = 0; entry < 9; ++entry) {
+            difference = std::max(difference, std::abs(product[entry] - candidate.rotation[entry]));
+          }
+          if (difference <= 1e-10) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          closed = false;
+          message = "the symmetry operations are not closed under composition";
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /// Projects a 3N Cartesian vector onto the invariant subspace.
+  void Project(std::vector<double>& values) const {
+    if (!active) {
+      return;
+    }
+    const double inverseCount = 1.0 / static_cast<double>(operations.size());
+    std::vector<double> projected(values.size(), 0.0);
+    const std::size_t atoms = values.size() / 3;
+    for (const SymmetryOperation& operation : operations) {
+      const std::array<double, 9>& rotation = operation.rotation;
+      for (std::size_t atom = 0; atom < atoms; ++atom) {
+        const double x = values[3 * atom];
+        const double y = values[3 * atom + 1];
+        const double z = values[3 * atom + 2];
+        const std::size_t target = 3 * static_cast<std::size_t>(operation.permutation[atom]);
+        projected[target] += rotation[0] * x + rotation[1] * y + rotation[2] * z;
+        projected[target + 1] += rotation[3] * x + rotation[4] * y + rotation[5] * z;
+        projected[target + 2] += rotation[6] * x + rotation[7] * y + rotation[8] * z;
+      }
+    }
+    for (double& value : projected) {
+      value *= inverseCount;
+    }
+    values.swap(projected);
+  }
+
+  /// Symmetrises coordinates in place and returns the largest coordinate move.
+  double SymmetriseStart(std::vector<double>& coordinates) const {
+    if (!active) {
+      return 0.0;
+    }
+    std::vector<double> projected = coordinates;
+    Project(projected);
+    double displacement = 0.0;
+    for (std::size_t i = 0; i < coordinates.size(); ++i) {
+      displacement = std::max(displacement, std::abs(projected[i] - coordinates[i]));
+    }
+    coordinates.swap(projected);
+    return displacement;
+  }
+
+  /// Checks that every operation maps frozen atoms to frozen atoms and each
+  /// geometric constraint to a constraint of the same kind and target.
+  bool CheckImages(const std::vector<Constraint>& constraints, std::string& message) const {
+    if (!active) {
+      return true;
+    }
+    std::vector<bool> frozen(atomCount, false);
+    for (const Constraint& constraint : constraints) {
+      if (constraint.kind == ConstraintKind::kFrozenAtom) {
+        frozen[constraint.atoms[0]] = true;
+      }
+    }
+    for (const SymmetryOperation& operation : operations) {
+      for (std::size_t ci = 0; ci < constraints.size(); ++ci) {
+        const Constraint& constraint = constraints[ci];
+        if (constraint.kind == ConstraintKind::kFrozenAtom) {
+          if (!frozen[operation.permutation[constraint.atoms[0]]]) {
+            message = "constraint " + std::to_string(ci) + " (frozen atom) has no symmetry image";
+            return false;
+          }
+          continue;
+        }
+        const std::size_t used = ConstraintAtomCount(constraint.kind);
+        std::array<std::uint32_t, 4> image{};
+        for (std::size_t i = 0; i < used; ++i) {
+          image[i] = operation.permutation[constraint.atoms[i]];
+        }
+        bool found = false;
+        for (const Constraint& other : constraints) {
+          if (other.kind != constraint.kind) {
+            continue;
+          }
+          bool forward = true;
+          bool reversed = true;
+          for (std::size_t i = 0; i < used; ++i) {
+            forward = forward && other.atoms[i] == image[i];
+            reversed = reversed && other.atoms[i] == image[used - 1 - i];
+          }
+          if ((forward || reversed) &&
+              std::abs(other.target - constraint.target) <= 1e-10) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          message = "constraint " + std::to_string(ci) + " has no symmetry image";
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+};
+
+/// Refuses a start gradient whose asymmetry norm ||g - P g|| exceeds 1e-6 of
+/// ||g|| plus 1e-10; otherwise replaces it with the projected gradient. Returns
+/// false with the message filled when the gradient is refused.
+bool ProjectStartGradient(const SymmetrySeam& symmetry, std::vector<double>& gradient,
+                          double& asymmetry, std::string& message) {
+  if (!symmetry.active) {
+    asymmetry = 0.0;
+    return true;
+  }
+  std::vector<double> projected = gradient;
+  symmetry.Project(projected);
+  double sumSquares = 0.0;
+  for (std::size_t i = 0; i < gradient.size(); ++i) {
+    const double difference = projected[i] - gradient[i];
+    sumSquares += difference * difference;
+  }
+  asymmetry = std::sqrt(sumSquares);
+  if (asymmetry > 1e-6 * NormOf(gradient) + 1e-10) {
+    message = "the start gradient is not symmetric under the supplied operations (asymmetry " +
+              std::to_string(asymmetry) + ")";
+    return false;
+  }
+  gradient.swap(projected);
+  return true;
+}
+
+/// Fills the record's best-fit rigid motion of the final geometry onto the
+/// start geometry: the unweighted Kabsch/Horn quaternion fit.
+void FillFinalFrame(const std::vector<double>& finalCoordinates,
+                    const std::vector<double>& startCoordinates, OptimizationResult& result) {
+  result.finalRotationAngle = 0.0;
+  result.finalTranslation.clear();
+  if (finalCoordinates.empty() || finalCoordinates.size() != startCoordinates.size() ||
+      finalCoordinates.size() % 3 != 0) {
+    return;
+  }
+  const std::size_t atoms = finalCoordinates.size() / 3;
+  std::array<double, 3> finalCentre{0.0, 0.0, 0.0};
+  std::array<double, 3> startCentre{0.0, 0.0, 0.0};
+  for (std::size_t atom = 0; atom < atoms; ++atom) {
+    for (std::size_t d = 0; d < 3; ++d) {
+      finalCentre[d] += finalCoordinates[3 * atom + d] / static_cast<double>(atoms);
+      startCentre[d] += startCoordinates[3 * atom + d] / static_cast<double>(atoms);
+    }
+  }
+  double rotation[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+  if (atoms > 1) {
+    double s[3][3] = {};
+    for (std::size_t atom = 0; atom < atoms; ++atom) {
+      for (std::size_t a = 0; a < 3; ++a) {
+        for (std::size_t b = 0; b < 3; ++b) {
+          s[a][b] += (finalCoordinates[3 * atom + a] - finalCentre[a]) *
+                     (startCoordinates[3 * atom + b] - startCentre[b]);
+        }
+      }
+    }
+    std::vector<double> matrix = {
+        s[0][0] + s[1][1] + s[2][2], s[1][2] - s[2][1], s[2][0] - s[0][2], s[0][1] - s[1][0],
+        s[1][2] - s[2][1], s[0][0] - s[1][1] - s[2][2], s[0][1] + s[1][0], s[2][0] + s[0][2],
+        s[2][0] - s[0][2], s[0][1] + s[1][0], -s[0][0] + s[1][1] - s[2][2], s[1][2] + s[2][1],
+        s[0][1] - s[1][0], s[2][0] + s[0][2], s[1][2] + s[2][1],
+        -s[0][0] - s[1][1] + s[2][2]};
+    std::vector<double> values;
+    std::vector<double> vectors;
+    if (internal::SymmetricEigen(matrix, 4, values, vectors)) {
+      double w = vectors[3];
+      double qx = vectors[7];
+      double qy = vectors[11];
+      double qz = vectors[15];
+      const double length = std::sqrt(w * w + qx * qx + qy * qy + qz * qz);
+      if (length > 0.0) {
+        w /= length;
+        qx /= length;
+        qy /= length;
+        qz /= length;
+      }
+      rotation[0][0] = w * w + qx * qx - qy * qy - qz * qz;
+      rotation[0][1] = 2.0 * (qx * qy - w * qz);
+      rotation[0][2] = 2.0 * (qx * qz + w * qy);
+      rotation[1][0] = 2.0 * (qx * qy + w * qz);
+      rotation[1][1] = w * w - qx * qx + qy * qy - qz * qz;
+      rotation[1][2] = 2.0 * (qy * qz - w * qx);
+      rotation[2][0] = 2.0 * (qx * qz - w * qy);
+      rotation[2][1] = 2.0 * (qy * qz + w * qx);
+      rotation[2][2] = w * w - qx * qx - qy * qy + qz * qz;
+      result.finalRotationAngle = 2.0 * std::acos(std::clamp(std::abs(w), 0.0, 1.0));
+    }
+  }
+  result.finalTranslation.resize(3, 0.0);
+  for (std::size_t d = 0; d < 3; ++d) {
+    result.finalTranslation[d] =
+        startCentre[d] - rotation[d][0] * finalCentre[0] - rotation[d][1] * finalCentre[1] -
+        rotation[d][2] * finalCentre[2];
+  }
+}
+
 /// The Cartesian L-BFGS path: the two-loop recursion with memory m, the
 /// Liu-Nocedal scaling from the newest pair, a curvature-pair test
 /// s.y > 1e-12 |s| |y|, and an Armijo line search with cubic backtracking
@@ -1210,12 +1502,14 @@ Status EvaluateCartesian(Surface& surface, std::span<const double> at, std::size
 /// memory) at 0.1 Bohr. Frozen atoms mask the gradient and the step.
 OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start,
                                  std::span<const int> atomicNumbers, std::size_t atomCount,
-                                 const OptimizerOptions& options) {
+                                 const OptimizerOptions& options,
+                                 std::vector<double>& startReference) {
   OptimizationResult result;
   const std::size_t n = 3 * atomCount;
   const Criteria criteria =
       options.profile == Profile::kCustom ? options.custom : CriteriaFor(options.profile);
   std::vector<double> original(start.begin(), start.end());
+  startReference = original;
   const auto refuse = [&](Reason reason, const std::string& message) {
     result.reason = reason;
     result.status = StatusOf(reason);
@@ -1268,6 +1562,34 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
     }
   };
 
+  SymmetrySeam symmetry;
+  result.symmetryGroupOrder = options.symmetry.size();
+  if (!options.symmetry.empty()) {
+    if (!(options.symmetryTolerance >= 0.0) || !std::isfinite(options.symmetryTolerance)) {
+      return refuse(Reason::kInvalidInput,
+                    "the symmetry tolerance must be finite and non-negative");
+    }
+    std::string symmetryMessage;
+    if (!symmetry.Prepare(options.symmetry, atomCount, symmetryMessage)) {
+      result.symmetryClosed = false;
+      return refuse(Reason::kSymmetryInconsistent, symmetryMessage);
+    }
+    result.symmetryClosed = true;
+    std::vector<double> symmetrised = original;
+    const double displacement = symmetry.SymmetriseStart(symmetrised);
+    result.symmetryStartDisplacement = displacement;
+    if (displacement > options.symmetryTolerance) {
+      return refuse(Reason::kSymmetryInconsistent,
+                    "the start geometry is not invariant under the symmetry operations (moves " +
+                        std::to_string(displacement) + " Bohr)");
+    }
+    if (!symmetry.CheckImages(options.constraints, symmetryMessage)) {
+      return refuse(Reason::kSymmetryInconsistent, symmetryMessage);
+    }
+    original = std::move(symmetrised);
+    startReference = original;
+  }
+
   // The start point.
   std::vector<double> x = original;
   SurfacePoint point;
@@ -1282,9 +1604,17 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
     return refuse(Reason::kStartNotConverged, "the surface did not converge at the start geometry");
   }
   std::vector<double> rawGradient = point.gradient;
+  std::string symmetryMessage;
+  if (!ProjectStartGradient(symmetry, rawGradient, result.symmetryStartGradientAsymmetry,
+                            symmetryMessage)) {
+    return refuse(Reason::kSymmetryInconsistent, symmetryMessage);
+  }
   std::vector<double> gradient(n);
   for (std::size_t i = 0; i < n; ++i) {
     gradient[i] = rawGradient[i] * mask[i];
+  }
+  if (symmetry.active) {
+    symmetry.Project(gradient);
   }
   // The masked gradient is projected off the rigid-body motions once here and
   // at every trial point: the two-loop directions and the curvature pairs then
@@ -1472,12 +1802,33 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
     Status lastTrialStatus = Status::kOk;
     bool lastUsable = false;
     double lastLength = stepLength;
+    double lastSymmetryCorrection = 0.0;
     for (int trial = 0; trial < 10; ++trial) {
       const double trialLength = stepLength;
       lastLength = trialLength;
       for (std::size_t i = 0; i < n; ++i) {
         xn[i] = x[i] + trialLength * p[i];
       }
+      double symmetryCorrection = 0.0;
+      if (symmetry.active) {
+        std::vector<double> displacement(n, 0.0);
+        for (std::size_t i = 0; i < n; ++i) {
+          displacement[i] = xn[i] - x[i];
+        }
+        std::vector<double> projected = displacement;
+        symmetry.Project(projected);
+        for (std::size_t i = 0; i < n; ++i) {
+          symmetryCorrection =
+              std::max(symmetryCorrection, std::abs(projected[i] - displacement[i]));
+          xn[i] = x[i] + projected[i];
+        }
+        result.symmetryMaxStepCorrection =
+            std::max(result.symmetryMaxStepCorrection, symmetryCorrection);
+        if (symmetryCorrection > 1e-6) {
+          ++result.notes.symmetryCorrectionsAbove1e6;
+        }
+      }
+      lastSymmetryCorrection = symmetryCorrection;
       ++result.surfaceCalls;
       lastTrialStatus = EvaluateCartesian(surface, xn, n, trialPoint, text);
       if (lastTrialStatus == Status::kUnsupported) {
@@ -1498,8 +1849,14 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
         continue;
       }
       consecutiveRejections = 0;
+      if (symmetry.active) {
+        symmetry.Project(trialPoint.gradient);
+      }
       for (std::size_t i = 0; i < n; ++i) {
         trialGradient[i] = trialPoint.gradient[i] * mask[i];
+      }
+      if (symmetry.active) {
+        symmetry.Project(trialGradient);
       }
       if (invariant) {
         const RigidProjector projector(xn);
@@ -1530,6 +1887,7 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
       trialRow.rejected = true;
       trialRow.fingerprint = trialPoint.fingerprint;
       trialRow.hessianSource = HessianSource::kModel;
+      trialRow.symmetryCorrection = symmetryCorrection;
       result.trajectory.push_back(trialRow);
       // The cubic through (0, E, g.p) and (a, E(a), g(a).p), clipped to
       // [0.1, 0.5] of the trial just taken.
@@ -1565,6 +1923,7 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
     StepRecord& head = result.trajectory[headIndex];
     head.predicted = lastLength * gp;
     head.actual = newEnergy - energy;
+    head.symmetryCorrection = lastSymmetryCorrection;
     const double sy = Dot(acceptedStep, y);
     const bool stored = sy > 1e-12 * NormOf(acceptedStep) * NormOf(y);
     head.updateSkipped = !stored;
@@ -1597,9 +1956,12 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
 
 }  // namespace
 
-OptimizationResult Optimize(Surface& surface, std::span<const double> start,
-                            std::span<const int> atomicNumbers, const OptimizerOptions& options) {
+OptimizationResult OptimizeCore(Surface& surface, std::span<const double> start,
+                                std::span<const int> atomicNumbers,
+                                const OptimizerOptions& options,
+                                std::vector<double>& startReference) {
   OptimizationResult result;
+  startReference.assign(start.begin(), start.end());
   std::size_t atomCount = atomicNumbers.size();
   if (atomCount == 0 && !options.bonds.empty() && start.size() % 3 == 0) {
     // A surface with no elements: the bond list carries the connectivity.
@@ -1655,7 +2017,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       result.coordinates = std::vector<double>(start.begin(), start.end());
       return result;
     }
-    return OptimizeLbfgs(surface, start, atomicNumbers, atomCount, options);
+    return OptimizeLbfgs(surface, start, atomicNumbers, atomCount, options, startReference);
   }
   for (const Constraint& constraint : options.constraints) {
     const std::size_t used = ConstraintAtomCount(constraint.kind);
@@ -1696,25 +2058,70 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     result.coordinates = std::vector<double>(start.begin(), start.end());
     return result;
   }
+
+  std::vector<double> startCoordinates(start.begin(), start.end());
+  SymmetrySeam symmetry;
+  result.symmetryGroupOrder = options.symmetry.size();
+  if (!options.symmetry.empty()) {
+    if (!(options.symmetryTolerance >= 0.0) || !std::isfinite(options.symmetryTolerance)) {
+      result.reason = Reason::kInvalidInput;
+      result.status = StatusOf(result.reason);
+      result.message = "the symmetry tolerance must be finite and non-negative";
+      result.coordinates = startCoordinates;
+      return result;
+    }
+    std::string symmetryMessage;
+    if (!symmetry.Prepare(options.symmetry, atomCount, symmetryMessage)) {
+      result.symmetryClosed = false;
+      result.reason = Reason::kSymmetryInconsistent;
+      result.status = StatusOf(result.reason);
+      result.message = symmetryMessage;
+      result.coordinates = startCoordinates;
+      return result;
+    }
+    result.symmetryClosed = true;
+    std::vector<double> symmetrised = startCoordinates;
+    const double displacement = symmetry.SymmetriseStart(symmetrised);
+    result.symmetryStartDisplacement = displacement;
+    if (displacement > options.symmetryTolerance) {
+      result.reason = Reason::kSymmetryInconsistent;
+      result.status = StatusOf(result.reason);
+      result.message =
+          "the start geometry is not invariant under the symmetry operations (moves " +
+          std::to_string(displacement) + " Bohr)";
+      result.coordinates = startCoordinates;
+      return result;
+    }
+    if (!symmetry.CheckImages(options.constraints, symmetryMessage)) {
+      result.reason = Reason::kSymmetryInconsistent;
+      result.status = StatusOf(result.reason);
+      result.message = symmetryMessage;
+      result.coordinates = startCoordinates;
+      return result;
+    }
+    startCoordinates = std::move(symmetrised);
+    startReference = startCoordinates;
+  }
+
   const double linearAngleBar = 175.0 * std::numbers::pi / 180.0;
   for (const Constraint& constraint : options.constraints) {
     if (constraint.kind != ConstraintKind::kDihedral) {
       continue;
     }
-    const double first =
-        AngleAt(start, constraint.atoms[0], constraint.atoms[1], constraint.atoms[2]);
-    const double second =
-        AngleAt(start, constraint.atoms[1], constraint.atoms[2], constraint.atoms[3]);
+    const double first = AngleAt(startCoordinates, constraint.atoms[0], constraint.atoms[1],
+                                 constraint.atoms[2]);
+    const double second = AngleAt(startCoordinates, constraint.atoms[1], constraint.atoms[2],
+                                  constraint.atoms[3]);
     if (first > linearAngleBar || second > linearAngleBar) {
       result.reason = Reason::kConstraintDegenerate;
       result.status = StatusOf(result.reason);
       result.message = "a dihedral constraint sits at a linear angle";
-      result.coordinates = std::vector<double>(start.begin(), start.end());
+      result.coordinates = startCoordinates;
       return result;
     }
   }
 
-  std::vector<double> coordinates(start.begin(), start.end());
+  std::vector<double> coordinates = startCoordinates;
   std::string text;
 
   // A transition-state search needs a start Hessian; when the caller supplies
@@ -1774,6 +2181,17 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     result.message = "the surface did not converge at the start geometry";
     result.coordinates = coordinates;
     return result;
+  }
+  if (symmetry.active) {
+    std::string symmetryMessage;
+    if (!ProjectStartGradient(symmetry, point.gradient,
+                              result.symmetryStartGradientAsymmetry, symmetryMessage)) {
+      result.reason = Reason::kSymmetryInconsistent;
+      result.status = StatusOf(result.reason);
+      result.message = symmetryMessage;
+      result.coordinates = coordinates;
+      return result;
+    }
   }
 
   const bool constrained = !options.constraints.empty();
@@ -1849,7 +2267,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
           equationPrimitive.push_back(FindConstraintPrimitive(
               internals, PrimitiveKind::kCartesian, {d, atom, 0, 0}));
           equationDihedral.push_back(false);
-          equationTarget.push_back(start[3 * atom + d]);
+          equationTarget.push_back(startCoordinates[3 * atom + d]);
           equationConstraint.push_back(ci);
         }
       } else {
@@ -2172,6 +2590,34 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         point[i] -= step[i];
       }
     }
+  };
+  // Projects the trial displacement onto the symmetry-invariant subspace:
+  // x_new <- x + P(x_new - x), recording the largest correction made and
+  // returning it.
+  const auto projectStep = [&](std::vector<double>& point,
+                               const std::vector<double>& previous) {
+    if (!symmetry.active) {
+      return 0.0;
+    }
+    std::vector<double> displacement(dimension, 0.0);
+    for (std::size_t i = 0; i < dimension; ++i) {
+      displacement[i] = point[i] - previous[i];
+    }
+    std::vector<double> projected = displacement;
+    symmetry.Project(projected);
+    double correction = 0.0;
+    for (std::size_t i = 0; i < dimension; ++i) {
+      correction = std::max(correction, std::abs(projected[i] - displacement[i]));
+      point[i] = previous[i] + projected[i];
+    }
+    result.symmetryMaxStepCorrection =
+        std::max(result.symmetryMaxStepCorrection, correction);
+    if (correction > 1e-6) {
+      ++result.notes.symmetryCorrectionsAbove1e6;
+    }
+    StepRecord& row = result.trajectory.back();
+    row.symmetryCorrection = std::max(row.symmetryCorrection, correction);
+    return correction;
   };
 
   for (std::size_t iteration = 0; iteration <= options.maxIterations; ++iteration) {
@@ -2671,15 +3117,17 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         return result;
       }
       bool snapped = false;
+      double symmetryCorrection = 0.0;
       if (constrained) {
         for (std::size_t atom : frozenAtoms) {
           for (std::size_t d = 0; d < 3; ++d) {
-            if (trial[3 * atom + d] != start[3 * atom + d]) {
+            if (trial[3 * atom + d] != startCoordinates[3 * atom + d]) {
               snapped = true;
             }
-            trial[3 * atom + d] = start[3 * atom + d];
+            trial[3 * atom + d] = startCoordinates[3 * atom + d];
           }
         }
+        symmetryCorrection = projectStep(trial, coordinates);
         // A dihedral primitive's derivative is singular at a linear bond
         // angle; the trial may not carry a constrained dihedral there.
         for (std::size_t k = 0; k < equationPrimitive.size(); ++k) {
@@ -2699,15 +3147,18 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
             return result;
           }
         }
+      } else if (symmetry.active) {
+        symmetryCorrection = projectStep(trial, coordinates);
       }
       for (std::size_t i = 0; i < dimension; ++i) {
         cartesianStep[i] = trial[i] - coordinates[i];
       }
       coordinates = trial;
       std::size_t snappedBuilds = 0;
-      if (snapped) {
-        // The frozen snap moved the trial off the point the trial metric was
-        // built at; the cached trial metric must belong to the snapped point.
+      if (snapped || symmetryCorrection > 0.0) {
+        // The frozen snap or the symmetry projection moved the trial off the
+        // point the trial metric was built at; the cached trial metric must
+        // belong to the final trial point.
         InternalMetric snappedMetric;
         const auto snapClock = std::chrono::steady_clock::now();
         const Status snapStatus = internals.Metric(coordinates, snappedMetric, text);
@@ -2760,9 +3211,14 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       negative = rfo.negative;
       predicted = rfo.predicted;
       stepNorm = NormOf(rfo.step);
+      std::vector<double> trial(coordinates.begin(), coordinates.end());
       for (std::size_t i = 0; i < dimension; ++i) {
-        cartesianStep[i] = rfo.step[i];
-        coordinates[i] += rfo.step[i];
+        trial[i] += rfo.step[i];
+      }
+      projectStep(trial, coordinates);
+      for (std::size_t i = 0; i < dimension; ++i) {
+        cartesianStep[i] = trial[i] - coordinates[i];
+        coordinates[i] = trial[i];
       }
     }
 
@@ -2782,6 +3238,10 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       result.energy = energy;
       result.gradient = gradient;
       return result;
+    }
+
+    if (trialStatus == Status::kOk && usable && trialPoint.converged && symmetry.active) {
+      symmetry.Project(trialPoint.gradient);
     }
 
     if (!usable || !trialPoint.converged) {
@@ -3013,6 +3473,14 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       fillConstraintForces(*finalMetricPtr, result.gradient);
     }
   }
+  return result;
+}
+
+OptimizationResult Optimize(Surface& surface, std::span<const double> start,
+                            std::span<const int> atomicNumbers, const OptimizerOptions& options) {
+  std::vector<double> startReference(start.begin(), start.end());
+  OptimizationResult result = OptimizeCore(surface, start, atomicNumbers, options, startReference);
+  FillFinalFrame(result.coordinates, startReference, result);
   return result;
 }
 

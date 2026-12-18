@@ -216,12 +216,13 @@ std::vector<double> WaterStart() {
   return coordinates;
 }
 
-ValenceForceField BenzeneForceField() {
+ValenceForceField BenzeneForceField(double c0h6RangeScale) {
   constexpr double kTwoPiOverThree = 2.0 * std::numbers::pi / 3.0;
   std::vector<ValenceTerm> terms;
   for (std::size_t k = 0; k < 6; ++k) {
     terms.push_back({ValenceTerm::Kind::kMorse, {k, (k + 1) % 6}, {0.18, 1.9, 2.64}});
-    terms.push_back({ValenceTerm::Kind::kMorse, {k, 6 + k}, {0.16, 1.8, 2.05}});
+    const double range = k == 0 ? 1.8 * c0h6RangeScale : 1.8;
+    terms.push_back({ValenceTerm::Kind::kMorse, {k, 6 + k}, {0.16, range, 2.05}});
   }
   for (std::size_t k = 0; k < 6; ++k) {
     const std::size_t a = (k + 5) % 6;

@@ -25,6 +25,9 @@ on it.
   constraints on the RFO minima; Cartesian L-BFGS with frozen atoms masked, an
   Armijo line search with cubic backtracking and an opt-in Lindh preconditioner;
   and first-order transition-state searches.
+- **Symmetry** — caller-supplied point-group operations checked for closure,
+  start symmetrisation, gradient and step projection, constraint and frozen
+  image checks, and the frame and correction record.
 - **Finite-difference surfaces** — central differences of another surface's
   gradients, marked `HessianSource::kFiniteDifference` and counted in
   `InnerGradientCalls()`.
@@ -39,6 +42,13 @@ Cartesian coordinates are in Bohr, atom-major: entry 3*i + d is direction d
 of atom i, and the caller's atom order is never permuted. Energies are in
 Hartree, gradients in Hartree/Bohr, Hessians in Hartree/Bohr^2, distances in
 Bohr and angles in radians.
+
+## Migrating from 0.11.0
+
+Version 0.12.0 adds the symmetry seam: `SymmetryOperation`,
+`OptimizerOptions::symmetry` and `symmetryTolerance`, and the symmetry and
+frame record fields of `OptimizationResult`. See the README's migration
+section for the full list.
 
 ## Migrating from 0.10.0
 
