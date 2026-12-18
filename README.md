@@ -44,6 +44,18 @@ or wavefunctions.
   that answers energies and gradients and serves a Hessian by central
   differences of its gradients (step `1e-3` Bohr by default), marked with
   `HessianSource::kFiniteDifference` and counted in `InnerGradientCalls()`.
+- **Harmonic analysis and anharmonic force constants** — `ComputeHarmonicData`
+  mass-weights and projects a Cartesian Hessian, returning signed frequencies,
+  normal modes, principal moments and rotational constants for bent, linear
+  and monatomic species. `ComputeCubicQuarticForceConstants` differentiates
+  surface Hessians along the normal modes for the cubic tensor and the
+  semi-diagonal quartic force constants.
+- **Thermochemistry** — `ComputeThermochemistry` evaluates RRHO partition
+  functions for nonlinear, linear and monatomic species at 1 bar by default,
+  with a caller-supplied symmetry number and electronic degeneracy, returning
+  entropy, enthalpy, internal energy, Gibbs free energy and heat capacities.
+  The entropic quasi-RRHO treatment of low-frequency modes is optional, and an
+  imaginary mode is refused with a named reason.
 
 **Full API documentation: <https://myamlak.github.io/procrustics/>**
 
@@ -174,10 +186,18 @@ against an installed prefix in CI.
 
 ## Current scope
 
-This release covers coordinates, optimisation and finite-difference surfaces.
-Vibrational analysis (harmonic frequencies, thermochemistry and vibrational
-perturbation theory) and intrinsic reaction coordinate following are not part
-of this release.
+This release covers coordinates, optimisation, finite-difference surfaces,
+harmonic analysis, semi-numerical cubic and quartic force constants and RRHO
+thermochemistry. Vibrational perturbation theory (VPT2 and GVPT2) and intrinsic
+reaction coordinate following are not part of this release.
+
+## Migrating from 0.12.0
+
+Version 0.13.0 adds two headers, `procrustics/harmonic.hpp` and
+`procrustics/thermochemistry.hpp`. A new reason is appended to `Reason` as
+`kThermoImaginaryMode` (value 17, id `procrustics.v1.thermo.imaginary-mode`,
+status `kInvalidArgument`), and `kReasonTableVersion` becomes 2. Existing
+enum values and signatures are unchanged.
 
 ## Migrating from 0.11.0
 

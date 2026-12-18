@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 # Standalone boundary: no dependencies beyond the standard library, no PCH,
 # no foreign targets, paths or types.
-project(procrustics VERSION 0.12.0 LANGUAGES CXX)
+project(procrustics VERSION 0.13.0 LANGUAGES CXX)
 
 if (CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(PROCRUSTICS_TOP_LEVEL ON)
@@ -23,9 +23,11 @@ option(PROCRUSTICS_LONG_TESTS "Build the long-running gates into the test suite"
 add_library(procrustics
     src/coordinates.cpp
     src/finite_difference.cpp
+    src/harmonic.cpp
     src/optimizer.cpp
     src/status.cpp
     src/symmetric_eigen.cpp
+    src/thermochemistry.cpp
 )
 add_library(procrustics::procrustics ALIAS procrustics)
 
@@ -115,13 +117,15 @@ if (PROCRUSTICS_BUILD_TESTS)
         tests/finite_difference_test.cpp
         tests/force_fields.cpp
         tests/force_fields_test.cpp
+        tests/harmonic_test.cpp
         tests/model_surfaces.cpp
         tests/model_surfaces_test.cpp
         tests/optimizer_test.cpp
         tests/rotation_tables.cpp
         tests/surface_test.cpp
         tests/symmetric_eigen_test.cpp
-        tests/symmetry_test.cpp)
+        tests/symmetry_test.cpp
+        tests/thermochemistry_test.cpp)
     target_include_directories(procrustics-tests PRIVATE tests ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(procrustics-tests PRIVATE procrustics gtest gtest_main)
     if (PROCRUSTICS_LONG_TESTS)
