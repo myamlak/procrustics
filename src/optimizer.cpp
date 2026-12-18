@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -765,21 +766,21 @@ bool AllFinite(std::span<const double> values) {
 }
 
 /// The internal Hessian of a caller-supplied Cartesian Hessian, transformed
-/// with the K term: H_q = G^- B (H_x - K) B^T G^- with K = sum_r g_r d2q_r,
-/// the internal gradient contracted with every primitive's Cartesian second
-/// derivative. The result is checked symmetric at 1e-10 relative.
+/// with the K term: H_q = G^- B (H_x - K) B^T G^- = B C^+ M C^+ B^T with
+/// M = H_x - K and K = sum_r g_r d2q_r, the internal gradient contracted with
+/// every primitive's Cartesian second derivative. In factored form
+/// C^+ M C^+ = T V^T with T = V Lambda^-1 (V^T M V) Lambda^-1, so
+/// H_q = (B T)(B V)^T costs O(n^2 a + n m a + m^2 a + m a^2). The result is
+/// checked symmetric at 1e-10 relative.
 Status InternalHessianFromCartesian(const InternalCoordinates& internals,
                                     std::span<const double> coordinates,
                                     std::span<const double> cartesianGradient,
                                     std::span<const double> cartesianHessian,
-                                    std::vector<double>& out, std::string& message) {
-  InternalMetric metric;
-  Status metricStatus = internals.Metric(coordinates, metric, message);
-  if (metricStatus != Status::kOk) {
-    return metricStatus;
-  }
+                                    const InternalMetric& metric, std::vector<double>& out,
+                                    std::string& message) {
   const std::size_t n = internals.PrimitiveCount();
   const std::size_t dimension = coordinates.size();
+  const std::size_t active = metric.activeCount;
   const std::vector<double> internalGradient =
       internals.ToInternalGradient(metric, cartesianGradient);
   // K = sum_r g_r d2q_r.
@@ -793,42 +794,77 @@ Status InternalHessianFromCartesian(const InternalCoordinates& internals,
       k[i] += internalGradient[r] * second[i];
     }
   }
-  // M = B (H_x - K) B^T, then H_q = G^- M G^-.
   std::vector<double> difference(dimension * dimension, 0.0);
   for (std::size_t i = 0; i < dimension * dimension; ++i) {
     difference[i] = cartesianHessian[i] - k[i];
   }
-  std::vector<double> c(dimension * n, 0.0);
-  for (std::size_t i = 0; i < dimension; ++i) {
-    for (std::size_t r = 0; r < n; ++r) {
-      double sum = 0.0;
-      for (std::size_t j = 0; j < dimension; ++j) {
-        sum += difference[i * dimension + j] * metric.wilsonB[r * dimension + j];
-      }
-      c[i * n + r] = sum;
-    }
-  }
-  std::vector<double> m(n * n, 0.0);
-  for (std::size_t r = 0; r < n; ++r) {
-    for (std::size_t s = 0; s < n; ++s) {
-      double sum = 0.0;
-      for (std::size_t i = 0; i < dimension; ++i) {
-        sum += metric.wilsonB[r * dimension + i] * c[i * n + s];
-      }
-      m[r * n + s] = sum;
-    }
-  }
   std::vector<double> hq(n * n, 0.0);
-  for (std::size_t a = 0; a < n; ++a) {
-    for (std::size_t b = 0; b < n; ++b) {
-      double sum = 0.0;
-      for (std::size_t p = 0; p < n; ++p) {
-        for (std::size_t q = 0; q < n; ++q) {
-          sum += metric.generalisedInverse[a * n + p] * m[p * n + q] *
-                 metric.generalisedInverse[q * n + b];
+  if (active > 0) {
+    // MV = M V (dimension x active).
+    std::vector<double> mv(dimension * active, 0.0);
+    for (std::size_t i = 0; i < dimension; ++i) {
+      for (std::size_t j = 0; j < dimension; ++j) {
+        const double mij = difference[i * dimension + j];
+        if (mij == 0.0) {
+          continue;
+        }
+        for (std::size_t c = 0; c < active; ++c) {
+          mv[i * active + c] += mij * metric.cartesianBasis[j * active + c];
         }
       }
-      hq[a * n + b] = sum;
+    }
+    // Q = V^T MV (active x active).
+    std::vector<double> q(active * active, 0.0);
+    for (std::size_t a = 0; a < active; ++a) {
+      for (std::size_t b = 0; b < active; ++b) {
+        double sum = 0.0;
+        for (std::size_t d = 0; d < dimension; ++d) {
+          sum += metric.cartesianBasis[d * active + a] * mv[d * active + b];
+        }
+        q[a * active + b] = sum / (metric.eigenvalues[a] * metric.eigenvalues[b]);
+      }
+    }
+    // T = V (Lambda^-1 Q Lambda^-1) (dimension x active).
+    std::vector<double> t(dimension * active, 0.0);
+    for (std::size_t d = 0; d < dimension; ++d) {
+      for (std::size_t a = 0; a < active; ++a) {
+        double sum = 0.0;
+        for (std::size_t b = 0; b < active; ++b) {
+          sum += metric.cartesianBasis[d * active + b] * q[b * active + a];
+        }
+        t[d * active + a] = sum;
+      }
+    }
+    // Y1 = B T and Y2 = B V (n x active), then H_q = Y1 Y2^T.
+    std::vector<double> y1(n * active, 0.0);
+    std::vector<double> y2(n * active, 0.0);
+    for (std::size_t r = 0; r < n; ++r) {
+      for (std::size_t d = 0; d < dimension; ++d) {
+        const double b = metric.wilsonB[r * dimension + d];
+        if (b == 0.0) {
+          continue;
+        }
+        for (std::size_t a = 0; a < active; ++a) {
+          y1[r * active + a] += b * t[d * active + a];
+          y2[r * active + a] += b * metric.cartesianBasis[d * active + a];
+        }
+      }
+    }
+    for (std::size_t a = 0; a < n; ++a) {
+      for (std::size_t b = 0; b < n; ++b) {
+        double sum = 0.0;
+        for (std::size_t c = 0; c < active; ++c) {
+          sum += y1[a * active + c] * y2[b * active + c];
+        }
+        hq[a * n + b] = sum;
+      }
+    }
+    for (std::size_t a = 0; a < n; ++a) {
+      for (std::size_t b = a + 1; b < n; ++b) {
+        const double average = 0.5 * (hq[a * n + b] + hq[b * n + a]);
+        hq[a * n + b] = average;
+        hq[b * n + a] = average;
+      }
     }
   }
   double largest = 0.0;
@@ -845,6 +881,37 @@ Status InternalHessianFromCartesian(const InternalCoordinates& internals,
   }
   out = std::move(hq);
   return Status::kOk;
+}
+
+/// U^T H U in two products: W = H U, then the upper triangle of U^T W,
+/// written to both triangles so the result is exactly symmetric.
+std::vector<double> DelocalisedHessian(const std::vector<double>& dense,
+                                       const InternalMetric& metric, std::size_t n) {
+  const std::size_t active = metric.activeCount;
+  std::vector<double> product(n * active, 0.0);
+  for (std::size_t p = 0; p < n; ++p) {
+    for (std::size_t q = 0; q < n; ++q) {
+      const double hpq = dense[p * n + q];
+      if (hpq == 0.0) {
+        continue;
+      }
+      for (std::size_t k = 0; k < active; ++k) {
+        product[p * active + k] += hpq * metric.delocalised[q * active + k];
+      }
+    }
+  }
+  std::vector<double> out(active * active, 0.0);
+  for (std::size_t k = 0; k < active; ++k) {
+    for (std::size_t l = k; l < active; ++l) {
+      double sum = 0.0;
+      for (std::size_t p = 0; p < n; ++p) {
+        sum += metric.delocalised[p * active + k] * product[p * active + l];
+      }
+      out[k * active + l] = sum;
+      out[l * active + k] = sum;
+    }
+  }
+  return out;
 }
 
 // --- The L-BFGS path --------------------------------------------------------
@@ -1815,14 +1882,10 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       }
     }
   }
-  const auto fillConstraintForces = [&](std::span<const double> at, std::span<const double> g) {
+  const auto fillConstraintForces = [&](const InternalMetric& metric,
+                                        std::span<const double> g) {
     result.constraintForces.clear();
     if (!constrained) {
-      return;
-    }
-    InternalMetric metric;
-    std::string forceMessage;
-    if (internals.Metric(at, metric, forceMessage) != Status::kOk) {
       return;
     }
     const std::size_t equations = equationPrimitive.size();
@@ -1854,6 +1917,54 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     CholeskySolve(gram, equations, rhs);
     result.constraintForces = std::move(rhs);
   };
+
+  // One-entry cache of the metric at one geometry. The key is the coordinate
+  // bytes and the rotation-reference generation: a TRIC refresh moves the
+  // rotation rows between the back-transformation's metric and the next loop
+  // head, so the generation must match as well as the geometry.
+  struct MetricCache {
+    bool valid = false;
+    std::uint64_t generation = 0;
+    std::vector<double> coordinates;
+    InternalMetric metric;
+    std::size_t builds = 0;
+    double seconds = 0.0;
+  };
+  MetricCache cache;
+  std::string cacheMessage;
+  const auto getMetric = [&](std::span<const double> at,
+                             const InternalMetric*& outMetric) -> Status {
+    const std::uint64_t generation = internals.ReferenceGeneration();
+    if (cache.valid && cache.generation == generation && cache.coordinates.size() == at.size() &&
+        std::equal(cache.coordinates.begin(), cache.coordinates.end(), at.begin())) {
+      outMetric = &cache.metric;
+      return Status::kOk;
+    }
+    InternalMetric fresh;
+    const auto startClock = std::chrono::steady_clock::now();
+    const Status status = internals.Metric(at, fresh, cacheMessage);
+    cache.seconds +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - startClock).count();
+    ++cache.builds;
+    if (status != Status::kOk) {
+      cache.valid = false;
+      return status;
+    }
+    cache.generation = generation;
+    cache.coordinates.assign(at.begin(), at.end());
+    cache.metric = std::move(fresh);
+    cache.valid = true;
+    outMetric = &cache.metric;
+    return Status::kOk;
+  };
+  const auto storeMetric = [&](std::span<const double> at, std::uint64_t generation,
+                               InternalMetric&& metric) {
+    cache.generation = generation;
+    cache.coordinates.assign(at.begin(), at.end());
+    cache.metric = std::move(metric);
+    cache.valid = true;
+  };
+  const auto clearMetricCache = [&]() { cache.valid = false; };
 
   std::vector<double> finiteDifferenceStartHessian;
   if (saddle && options.initialHessian.empty()) {
@@ -1888,6 +1999,22 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                              : (finiteDifference ? HessianSource::kFiniteDifference
                                                  : HessianSource::kModel);
   const HessianSource startSource = source;
+  const InternalMetric* startMetric = nullptr;
+  if (internal && (saddle || !startHessian.empty())) {
+    const Status metricStatus = getMetric(coordinates, startMetric);
+    if (metricStatus != Status::kOk) {
+      result.reason = metricStatus == Status::kInvalidArgument ? Reason::kInvalidInput
+                                                               : Reason::kEigenFailure;
+      result.status = StatusOf(result.reason);
+      result.message = cacheMessage;
+      result.coordinates = coordinates;
+      return result;
+    }
+  }
+  // Metric builds made outside a step (the start-Hessian transform and a
+  // coordinate rebuild) are charged to the next row.
+  std::size_t pendingMetricBuilds = cache.builds;
+  double pendingMetricSeconds = cache.seconds;
   if (internal) {
     if (startHessian.empty()) {
       hessian = unitModel ? UnitModelHessian(internals)
@@ -1895,7 +2022,8 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     } else {
       std::string transformMessage;
       const Status transformed = InternalHessianFromCartesian(
-          internals, coordinates, point.gradient, startHessian, hessian, transformMessage);
+          internals, coordinates, point.gradient, startHessian, *startMetric, hessian,
+          transformMessage);
       if (transformed != Status::kOk) {
         result.reason = transformed == Status::kInvalidArgument
                             ? Reason::kInvalidInput
@@ -1921,23 +2049,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   // The step-basis Hessian builders, shared by the saddle pre-pass and the
   // minimiser's step.
   const auto buildDelocalisedHessian = [&](const InternalMetric& metric) {
-    const std::size_t n = internals.PrimitiveCount();
-    const std::size_t active = metric.activeCount;
-    std::vector<double> hd(active * active, 0.0);
-    for (std::size_t k = 0; k < active; ++k) {
-      for (std::size_t l = 0; l < active; ++l) {
-        double sum = 0.0;
-        for (std::size_t p = 0; p < n; ++p) {
-          double rowSum = 0.0;
-          for (std::size_t q = 0; q < n; ++q) {
-            rowSum += hessian[p * n + q] * metric.delocalised[q * active + l];
-          }
-          sum += metric.delocalised[p * active + k] * rowSum;
-        }
-        hd[k * active + l] = sum;
-      }
-    }
-    return hd;
+    return DelocalisedHessian(hessian, metric, internals.PrimitiveCount());
   };
   const auto projectCartesian = [&](const std::vector<double>& input) {
     const RigidProjector projector(coordinates);
@@ -2019,19 +2131,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     // none has no mode to follow.
     HessianEigen startEigen;
     if (internal) {
-      InternalMetric startMetric;
-      std::string metricMessage;
-      const Status metricStatus = internals.Metric(coordinates, startMetric, metricMessage);
-      if (metricStatus != Status::kOk) {
-        result.reason = metricStatus == Status::kInvalidArgument
-                            ? Reason::kInvalidInput
-                            : Reason::kEigenFailure;
-        result.status = StatusOf(result.reason);
-        result.message = metricMessage;
-        result.coordinates = coordinates;
-        return result;
-      }
-      startEigen = Decompose(buildDelocalisedHessian(startMetric), startMetric.activeCount);
+      startEigen = Decompose(buildDelocalisedHessian(*startMetric), startMetric->activeCount);
     } else {
       startEigen = Decompose(projectRigid ? projectCartesian(hessian) : hessian, dimension);
     }
@@ -2060,6 +2160,19 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   std::size_t consecutiveRejections = 0;
   std::size_t consecutiveBoundRejections = 0;
   std::vector<double> constraintResidualHistory;
+  std::vector<double> previousCoordinates;
+  // The trial is reverted to the exact stored point on the internal paths
+  // (trial - (trial - x) is not x bitwise) and by subtracting the step on
+  // the Cartesian path.
+  const auto revertTrial = [&](std::vector<double>& point, const std::vector<double>& step) {
+    if (internal && previousCoordinates.size() == dimension) {
+      point = previousCoordinates;
+    } else {
+      for (std::size_t i = 0; i < dimension; ++i) {
+        point[i] -= step[i];
+      }
+    }
+  };
 
   for (std::size_t iteration = 0; iteration <= options.maxIterations; ++iteration) {
     if (tric) {
@@ -2071,24 +2184,31 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     // on the row) and, for a saddle search, the Hessian's decomposition
     // before the convergence test, whose negative count is part of the test
     // and whose followed mode is chosen by overlap with the previous step's.
-    InternalMetric metric;
-    bool haveMetric = false;
+    const std::size_t buildsBefore = cache.builds;
+    const double cacheSecondsBefore = cache.seconds;
+    const InternalMetric* metricPtr = nullptr;
     if (internal) {
-      std::string metricMessage;
-      const Status metricStatus = internals.Metric(coordinates, metric, metricMessage);
+      const Status metricStatus = getMetric(coordinates, metricPtr);
       if (metricStatus != Status::kOk) {
         result.reason = metricStatus == Status::kInvalidArgument
                             ? Reason::kInvalidInput
                             : Reason::kEigenFailure;
         result.status = StatusOf(result.reason);
-        result.message = metricMessage;
+        result.message = cacheMessage;
         result.coordinates = coordinates;
         result.energy = energy;
         result.gradient = gradient;
         return result;
       }
-      haveMetric = true;
     }
+    const std::size_t headBuilds =
+        cache.builds - buildsBefore + pendingMetricBuilds;
+    double algebraSeconds = cache.seconds - cacheSecondsBefore + pendingMetricSeconds;
+    pendingMetricBuilds = 0;
+    pendingMetricSeconds = 0.0;
+    InternalMetric emptyMetric;
+    const InternalMetric& metric = metricPtr != nullptr ? *metricPtr : emptyMetric;
+    const bool haveMetric = metricPtr != nullptr;
     double constraintResidual = 0.0;
     std::vector<double> constraintDelta;
     if (constrained) {
@@ -2153,8 +2273,12 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     row.constraintResidual = constraintResidual;
     row.fingerprint = fingerprint;
     row.hessianSource = source;
+    row.metricBuilds = static_cast<std::uint32_t>(headBuilds);
     if (haveMetric) {
       row.rank = static_cast<std::uint32_t>(metric.activeCount);
+      row.metricRoute = metric.route;
+      row.metricNearCut = metric.nearCut;
+      row.algebraSeconds = algebraSeconds;
     }
     if (saddle) {
       row.negativeEigenvalues = saddleEigen ? saddleEigen->negative : 0;
@@ -2209,23 +2333,11 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         }
         std::size_t negatives = 0;
         if (internal) {
-          InternalMetric finalMetric;
           std::string gateMessage;
-          const Status metricStatus = internals.Metric(coordinates, finalMetric, gateMessage);
-          if (metricStatus != Status::kOk) {
-            result.reason = metricStatus == Status::kInvalidArgument
-                                ? Reason::kInvalidInput
-                                : Reason::kEigenFailure;
-            result.status = StatusOf(result.reason);
-            result.message = gateMessage;
-            result.coordinates = coordinates;
-            result.energy = energy;
-            result.gradient = gradient;
-            return result;
-          }
           std::vector<double> internalFinal;
           const Status transformed = InternalHessianFromCartesian(
-              internals, coordinates, gradient, finalHessian, internalFinal, gateMessage);
+              internals, coordinates, gradient, finalHessian, metric, internalFinal,
+              gateMessage);
           if (transformed != Status::kOk) {
             result.reason = transformed == Status::kInvalidArgument
                                 ? Reason::kInvalidInput
@@ -2238,22 +2350,9 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
             return result;
           }
           const std::size_t n = internals.PrimitiveCount();
-          const std::size_t active = finalMetric.activeCount;
-          std::vector<double> hd(active * active, 0.0);
-          for (std::size_t k = 0; k < active; ++k) {
-            for (std::size_t l = 0; l < active; ++l) {
-              double sum = 0.0;
-              for (std::size_t p = 0; p < n; ++p) {
-                double rowSum = 0.0;
-                for (std::size_t q = 0; q < n; ++q) {
-                  rowSum +=
-                      internalFinal[p * n + q] * finalMetric.delocalised[q * active + l];
-                }
-                sum += finalMetric.delocalised[p * active + k] * rowSum;
-              }
-              hd[k * active + l] = sum;
-            }
-          }
+          const std::size_t active = metric.activeCount;
+          const std::vector<double> hd =
+              DelocalisedHessian(internalFinal, metric, n);
           const HessianEigen finalEigen = Decompose(hd, active);
           if (!finalEigen.ok) {
             result.status = Status::kNotConverged;
@@ -2297,7 +2396,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       result.coordinates = coordinates;
       result.energy = energy;
       result.gradient = gradient;
-      fillConstraintForces(result.coordinates, result.gradient);
+      fillConstraintForces(metric, result.gradient);
       return result;
     }
     if (iteration == options.maxIterations) {
@@ -2315,19 +2414,13 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     double predicted = 0.0;
     std::size_t negative = 0;
     BackTransformReport backTransform;
+    InternalMetric trialMetric;
+    std::uint64_t stepGeneration = 0;
     if (internal) {
       const std::size_t n = internals.PrimitiveCount();
       const std::size_t active = metric.activeCount;
-      const std::vector<double> internalGradient =
-          internals.ToInternalGradient(metric, gradient);
-      std::vector<double> gd(active, 0.0);
-      for (std::size_t k = 0; k < active; ++k) {
-        double sum = 0.0;
-        for (std::size_t r = 0; r < n; ++r) {
-          sum += metric.delocalised[r * active + k] * internalGradient[r];
-        }
-        gd[k] = sum;
-      }
+      previousCoordinates.assign(coordinates.begin(), coordinates.end());
+      const std::vector<double> gd = internals.ToDelocalisedGradient(metric, gradient);
       std::vector<double> dq(n, 0.0);
       if (constrained) {
         const std::size_t equations = equationPrimitive.size();
@@ -2414,7 +2507,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
             result.coordinates = coordinates;
             result.energy = energy;
             result.gradient = gradient;
-            fillConstraintForces(result.coordinates, result.gradient);
+            fillConstraintForces(metric, result.gradient);
             return result;
           }
         }
@@ -2446,7 +2539,10 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
           }
           correctionNorm = NormOf(correction);
         }
+        const auto hessianClock = std::chrono::steady_clock::now();
         const std::vector<double> hd = buildDelocalisedHessian(metric);
+        algebraSeconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - hessianClock).count();
         std::vector<double> shifted = gd;
         for (std::size_t a = 0; a < active; ++a) {
           double sum = 0.0;
@@ -2529,7 +2625,11 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         if (saddle) {
           rfo = SaddleStep(*saddleEigen, gd, active, trustRadius, followedIndex);
         } else {
+          const auto hessianClock = std::chrono::steady_clock::now();
           const std::vector<double> hd = buildDelocalisedHessian(metric);
+          algebraSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                          hessianClock)
+                                .count();
           rfo = RestrictedStep(hd, gd, active, trustRadius);
         }
         if (!rfo.ok) {
@@ -2553,8 +2653,12 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         }
       }
       std::vector<double> trial;
-      const Status backStatus =
-          internals.BackTransform(coordinates, dq, backTransform, trial, text);
+      stepGeneration = internals.ReferenceGeneration();
+      const auto backClock = std::chrono::steady_clock::now();
+      const Status backStatus = internals.BackTransform(coordinates, dq, metric, backTransform,
+                                                        trial, trialMetric, text);
+      algebraSeconds +=
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - backClock).count();
       if (backStatus != Status::kOk) {
         result.reason = backStatus == Status::kInvalidArgument
                             ? Reason::kInvalidInput
@@ -2566,9 +2670,13 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         result.gradient = gradient;
         return result;
       }
+      bool snapped = false;
       if (constrained) {
         for (std::size_t atom : frozenAtoms) {
           for (std::size_t d = 0; d < 3; ++d) {
+            if (trial[3 * atom + d] != start[3 * atom + d]) {
+              snapped = true;
+            }
             trial[3 * atom + d] = start[3 * atom + d];
           }
         }
@@ -2596,6 +2704,40 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         cartesianStep[i] = trial[i] - coordinates[i];
       }
       coordinates = trial;
+      std::size_t snappedBuilds = 0;
+      if (snapped) {
+        // The frozen snap moved the trial off the point the trial metric was
+        // built at; the cached trial metric must belong to the snapped point.
+        InternalMetric snappedMetric;
+        const auto snapClock = std::chrono::steady_clock::now();
+        const Status snapStatus = internals.Metric(coordinates, snappedMetric, text);
+        algebraSeconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - snapClock).count();
+        if (snapStatus != Status::kOk) {
+          result.reason = snapStatus == Status::kInvalidArgument
+                              ? Reason::kInvalidInput
+                              : Reason::kEigenFailure;
+          result.status = StatusOf(result.reason);
+          result.message = text;
+          result.coordinates = coordinates;
+          result.energy = energy;
+          result.gradient = gradient;
+          return result;
+        }
+        trialMetric = std::move(snappedMetric);
+        snappedBuilds = 1;
+      }
+      StepRecord& stepRow = result.trajectory.back();
+      stepRow.backTransformIterations = static_cast<std::uint32_t>(backTransform.iterations);
+      stepRow.backTransformInnerIterations =
+          static_cast<std::uint32_t>(backTransform.innerIterations);
+      stepRow.backTransformRefactors = static_cast<std::uint32_t>(backTransform.refactors);
+      stepRow.backTransformResidual = backTransform.projectedResidual;
+      stepRow.backTransformFallback = backTransform.fellBackToFirstOrder;
+      stepRow.metricBuilds += static_cast<std::uint32_t>(backTransform.iterations + snappedBuilds);
+      stepRow.metricNearCut =
+          stepRow.metricNearCut || backTransform.nearCut || trialMetric.nearCut;
+      stepRow.algebraSeconds = algebraSeconds;
     } else {
       // P H P + 1e3 (I - P) on the rigid modes, with P formed by projecting
       // the identity's columns.
@@ -2635,9 +2777,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                                                               : Reason::kSurfaceError;
       result.status = StatusOf(result.reason);
       result.message = text;
-      for (std::size_t i = 0; i < dimension; ++i) {
-        coordinates[i] -= cartesianStep[i];
-      }
+      revertTrial(coordinates, cartesianStep);
       result.coordinates = coordinates;
       result.energy = energy;
       result.gradient = gradient;
@@ -2646,9 +2786,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
 
     if (!usable || !trialPoint.converged) {
       // A refused or unconverged trial: retake the step at a smaller radius.
-      for (std::size_t i = 0; i < dimension; ++i) {
-        coordinates[i] -= cartesianStep[i];
-      }
+      revertTrial(coordinates, cartesianStep);
       ++consecutiveRejections;
       consecutiveBoundRejections = 0;
       ++result.notes.rejectedSteps;
@@ -2695,34 +2833,21 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       // trust floor is retaken unchanged forever. The curvature pair must
       // pass the same positivity test as an accepted one.
       if (internal) {
-        // coordinates holds the trial point here; the old point is one step
-        // back. The rotation references were refreshed at the old point and
-        // serve both metrics within this step.
+        // coordinates holds the trial point here; the old point is the stored
+        // start of the step and its metric is the loop-head metric. The
+        // rotation references were refreshed at the old point and serve both
+        // metrics within this step.
         const std::size_t n = internals.PrimitiveCount();
-        std::vector<double> oldCoordinates(dimension, 0.0);
-        for (std::size_t i = 0; i < dimension; ++i) {
-          oldCoordinates[i] = coordinates[i] - cartesianStep[i];
+        const std::vector<double> s = internals.Difference(internals.Values(coordinates),
+                                                           internals.Values(previousCoordinates));
+        const std::vector<double> oldGradient = internals.ToInternalGradient(metric, gradient);
+        const std::vector<double> newGradient =
+            internals.ToInternalGradient(trialMetric, trialPoint.gradient);
+        std::vector<double> y(n, 0.0);
+        for (std::size_t r = 0; r < n; ++r) {
+          y[r] = newGradient[r] - oldGradient[r];
         }
-        InternalMetric oldMetric;
-        InternalMetric trialMetric;
-        std::string metricMessage;
-        Status metricStatus = internals.Metric(oldCoordinates, oldMetric, metricMessage);
-        if (metricStatus == Status::kOk) {
-          metricStatus = internals.Metric(coordinates, trialMetric, metricMessage);
-        }
-        if (metricStatus == Status::kOk) {
-          const std::vector<double> s =
-              internals.Difference(internals.Values(coordinates), internals.Values(oldCoordinates));
-          const std::vector<double> oldGradient =
-              internals.ToInternalGradient(oldMetric, gradient);
-          const std::vector<double> newGradient =
-              internals.ToInternalGradient(trialMetric, trialPoint.gradient);
-          std::vector<double> y(n, 0.0);
-          for (std::size_t r = 0; r < n; ++r) {
-            y[r] = newGradient[r] - oldGradient[r];
-          }
-          BfgsUpdate(hessian, s, y, n);
-        }
+        BfgsUpdate(hessian, s, y, n);
       } else {
         std::vector<double> y(dimension, 0.0);
         for (std::size_t i = 0; i < dimension; ++i) {
@@ -2730,9 +2855,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         }
         BfgsUpdate(hessian, cartesianStep, y, dimension);
       }
-      for (std::size_t i = 0; i < dimension; ++i) {
-        coordinates[i] -= cartesianStep[i];
-      }
+      revertTrial(coordinates, cartesianStep);
       ++consecutiveRejections;
       // A rejection counts towards collapse only when the step reached the
       // trust radius: a radius the step does not touch cannot be the reason
@@ -2765,7 +2888,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         result.coordinates = coordinates;
         result.energy = energy;
         result.gradient = gradient;
-        fillConstraintForces(result.coordinates, result.gradient);
+        fillConstraintForces(metric, result.gradient);
         return result;
       }
       continue;
@@ -2774,39 +2897,19 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     bool updateSkipped = false;
     if (internal) {
       const std::size_t n = internals.PrimitiveCount();
-      std::vector<double> oldCoordinates(dimension, 0.0);
-      for (std::size_t i = 0; i < dimension; ++i) {
-        oldCoordinates[i] = coordinates[i] - cartesianStep[i];
-      }
-      const std::vector<double> s =
-          internals.Difference(internals.Values(coordinates), internals.Values(oldCoordinates));
-      InternalMetric oldMetric;
-      InternalMetric newMetric;
-      std::string metricMessage;
-      Status metricStatus = internals.Metric(oldCoordinates, oldMetric, metricMessage);
-      if (metricStatus == Status::kOk) {
-        metricStatus = internals.Metric(coordinates, newMetric, metricMessage);
-      }
-      if (metricStatus != Status::kOk) {
-        result.reason = metricStatus == Status::kInvalidArgument
-                            ? Reason::kInvalidInput
-                            : Reason::kEigenFailure;
-        result.status = StatusOf(result.reason);
-        result.message = metricMessage;
-        result.coordinates = coordinates;
-        result.energy = energy;
-        result.gradient = gradient;
-        return result;
-      }
-      const std::vector<double> oldGradient = internals.ToInternalGradient(oldMetric, gradient);
+      const std::vector<double> s = internals.Difference(internals.Values(coordinates),
+                                                         internals.Values(previousCoordinates));
+      const std::vector<double> oldGradient = internals.ToInternalGradient(metric, gradient);
       const std::vector<double> newGradient =
-          internals.ToInternalGradient(newMetric, trialPoint.gradient);
+          internals.ToInternalGradient(trialMetric, trialPoint.gradient);
       std::vector<double> y(n, 0.0);
       for (std::size_t r = 0; r < n; ++r) {
         y[r] = newGradient[r] - oldGradient[r];
       }
       updateSkipped =
           saddle ? !BofillUpdate(hessian, s, y, n) : !BfgsUpdate(hessian, s, y, n);
+      // The trial metric is the loop-head metric of the next accepted point.
+      storeMetric(coordinates, stepGeneration, std::move(trialMetric));
     } else {
       std::vector<double> y(dimension, 0.0);
       for (std::size_t i = 0; i < dimension; ++i) {
@@ -2865,14 +2968,26 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         if (constrained) {
           buildConstraintEquations();
         }
+        clearMetricCache();
+        const std::size_t rebuildBuildsBefore = cache.builds;
+        const double rebuildSecondsBefore = cache.seconds;
         std::vector<double> rebuilt;
         bool transformed = false;
         if (!startHessian.empty()) {
-          std::string transformMessage;
-          transformed = InternalHessianFromCartesian(internals, coordinates, gradient,
-                                                     startHessian, rebuilt, transformMessage) ==
-                        Status::kOk;
+          const InternalMetric* rebuildMetric = nullptr;
+          if (getMetric(coordinates, rebuildMetric) == Status::kOk) {
+            const auto transformClock = std::chrono::steady_clock::now();
+            std::string transformMessage;
+            transformed = InternalHessianFromCartesian(internals, coordinates, gradient,
+                                                       startHessian, *rebuildMetric, rebuilt,
+                                                       transformMessage) == Status::kOk;
+            cache.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                           transformClock)
+                                 .count();
+          }
         }
+        pendingMetricBuilds += cache.builds - rebuildBuildsBefore;
+        pendingMetricSeconds += cache.seconds - rebuildSecondsBefore;
         if (transformed) {
           source = startSource;
         } else {
@@ -2892,7 +3007,12 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   result.coordinates = coordinates;
   result.energy = energy;
   result.gradient = gradient;
-  fillConstraintForces(result.coordinates, result.gradient);
+  if (internal) {
+    const InternalMetric* finalMetricPtr = nullptr;
+    if (getMetric(coordinates, finalMetricPtr) == Status::kOk) {
+      fillConstraintForces(*finalMetricPtr, result.gradient);
+    }
+  }
   return result;
 }
 

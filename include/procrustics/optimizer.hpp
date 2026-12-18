@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "procrustics/coordinates.hpp"
 #include "procrustics/status.hpp"
 #include "procrustics/surface.hpp"
 
@@ -239,8 +240,26 @@ struct StepRecord {
   bool updateSkipped = false; ///< The Hessian update was skipped (the curvature pair failed).
   bool gradientOnly = false; ///< The ratio test was skipped below the energy-noise floor.
   bool backTransformFallback = false; ///< The back-transformation fell back to first order.
-  std::uint32_t backTransformIterations = 0; ///< The back-transformation's iterations.
+  /// Fresh metric evaluations the back-transformation made (its refactor and
+  /// acceptance checks).
+  std::uint32_t backTransformIterations = 0;
+  /// Frozen-metric moves inside the back-transformation.
+  std::uint32_t backTransformInnerIterations = 0;
+  /// Fresh metric rebuilds inside the back-transformation beyond the deciding
+  /// check (iterations - 1).
+  std::uint32_t backTransformRefactors = 0;
   double backTransformResidual = 0.0; ///< The projected residual the back-transformation reached.
+  /// Metric eigen-decompositions charged to this step: the loop head when it
+  /// missed the cache plus the back-transformation's fresh evaluations.
+  std::uint32_t metricBuilds = 0;
+  /// Which algebra the step's metric used; kAuto where no metric is involved.
+  MetricRoute metricRoute = MetricRoute::kAuto;
+  /// True when the loop-head metric or any metric the back-transformation
+  /// evaluated had an eigenvalue within (1 +/- 1e-6) of the rank cut.
+  bool metricNearCut = false;
+  /// Wall time spent in the step's internal-coordinate algebra: metric builds,
+  /// the delocalised Hessian product and the back-transformation.
+  double algebraSeconds = 0.0;
   std::uint32_t rank = 0; ///< The step basis's rank, where a metric defines one.
   std::uint64_t fingerprint = 0; ///< The surface's own identifier for the point.
   HessianSource hessianSource = HessianSource::kModel; ///< Where the Hessian used here came from.

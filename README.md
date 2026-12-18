@@ -172,6 +172,28 @@ Vibrational analysis (harmonic frequencies, thermochemistry and vibrational
 perturbation theory) and intrinsic reaction coordinate following are not part
 of this release.
 
+## Migrating from 0.10.0
+
+Version 0.11.0 reworks the internal-coordinate metric algebra and makes these
+incompatible changes:
+
+- `InternalMetric::generalisedInverse` is removed; the generalised inverse is
+  never stored. Use `InternalCoordinates::ApplyGeneralisedInverse` for its
+  action, `ToInternalGradient` for `G^- B g`, or `ComputeMetric` to build the
+  metric quantities from a Wilson B matrix.
+- `BackTransformReport::iterations` now counts fresh metric evaluations, not
+  loop iterations; `innerIterations`, `refactors` and `nearCut` are added.
+- New public fields are inserted mid-struct in `BackTransformReport` and
+  `StepRecord`; positional aggregate initialisation needs updating.
+- Metrics choose the `C = B^T B` route automatically when the primitive count
+  exceeds 3N, with the `G = B B^T` route otherwise; `MetricRoute` selects or
+  reports the route, and `InternalMetric::nearCut` and
+  `StepRecord::metricNearCut` flag a near-cut rank.
+- `ToDelocalisedGradient`, the seven-argument `BackTransform` returning the
+  trial metric, `ReferenceGeneration`, and the optimizer step fields
+  `backTransformInnerIterations`, `backTransformRefactors`, `metricBuilds`,
+  `metricRoute`, `metricNearCut` and `algebraSeconds` are added.
+
 ## Contributing
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the ground rules (errors as
