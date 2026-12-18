@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <string>
@@ -911,6 +912,207 @@ std::size_t ConstraintAtomCount(ConstraintKind kind) noexcept {
   return 1;
 }
 
+/// The primitive kind that carries a geometric constraint's coordinate.
+PrimitiveKind ConstraintPrimitiveKind(ConstraintKind kind) {
+  switch (kind) {
+    case ConstraintKind::kFrozenAtom:
+      return PrimitiveKind::kCartesian;
+    case ConstraintKind::kDistance:
+      return PrimitiveKind::kBond;
+    case ConstraintKind::kAngle:
+      return PrimitiveKind::kAngle;
+    case ConstraintKind::kDihedral:
+      return PrimitiveKind::kDihedral;
+  }
+  return PrimitiveKind::kCartesian;
+}
+
+/// Whether \p primitive serves the coordinate \p kind over \p atoms: a bond
+/// matches either atom order, an angle either end order about the same
+/// centre, a dihedral its reverse, a Cartesian component its direction and
+/// atom.
+bool PrimitiveServes(const Primitive& primitive, PrimitiveKind kind,
+                     const std::array<std::size_t, 4>& atoms) {
+  const auto& have = primitive.atoms;
+  switch (kind) {
+    case PrimitiveKind::kCartesian:
+      return primitive.kind == PrimitiveKind::kCartesian && have[0] == atoms[0] &&
+             have[1] == atoms[1];
+    case PrimitiveKind::kBond:
+      if (primitive.kind != PrimitiveKind::kBond &&
+          primitive.kind != PrimitiveKind::kInterFragmentBond) {
+        return false;
+      }
+      return (have[0] == atoms[0] && have[1] == atoms[1]) ||
+             (have[0] == atoms[1] && have[1] == atoms[0]);
+    case PrimitiveKind::kAngle:
+      if (primitive.kind != PrimitiveKind::kAngle || have[1] != atoms[1]) {
+        return false;
+      }
+      return (have[0] == atoms[0] && have[2] == atoms[2]) ||
+             (have[0] == atoms[2] && have[2] == atoms[0]);
+    case PrimitiveKind::kDihedral: {
+      if (primitive.kind != PrimitiveKind::kDihedral) {
+        return false;
+      }
+      bool forward = true;
+      bool reversed = true;
+      for (std::size_t i = 0; i < 4; ++i) {
+        forward = forward && have[i] == atoms[i];
+        reversed = reversed && have[i] == atoms[3 - i];
+      }
+      return forward || reversed;
+    }
+    default:
+      return false;
+  }
+}
+
+/// The index of the primitive in \p coordinates serving \p kind over \p atoms.
+std::size_t FindConstraintPrimitive(const InternalCoordinates& coordinates, PrimitiveKind kind,
+                                    const std::array<std::size_t, 4>& atoms) {
+  const std::span<const Primitive> primitives = coordinates.Primitives();
+  for (std::size_t i = 0; i < primitives.size(); ++i) {
+    if (PrimitiveServes(primitives[i], kind, atoms)) {
+      return i;
+    }
+  }
+  return primitives.size();
+}
+
+/// The angle i-j-k at \p coordinates, in radians.
+double AngleAt(std::span<const double> coordinates, std::size_t i, std::size_t j, std::size_t k) {
+  double u[3];
+  double v[3];
+  for (std::size_t d = 0; d < 3; ++d) {
+    u[d] = coordinates[3 * i + d] - coordinates[3 * j + d];
+    v[d] = coordinates[3 * k + d] - coordinates[3 * j + d];
+  }
+  const double uu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+  const double vv = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+  const double uv = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+  if (uu <= 0.0 || vv <= 0.0) {
+    return 0.0;
+  }
+  return std::acos(std::clamp(uv / std::sqrt(uu * vv), -1.0, 1.0));
+}
+
+/// A projector onto the orthogonal complement of the span of added rows:
+/// each row is orthonormalised against the earlier ones and a row that adds
+/// no new direction is dropped.
+class RowProjector {
+ public:
+  void AddRow(std::span<const double> row) {
+    std::vector<double> candidate(row.begin(), row.end());
+    for (const auto& axis : basis_) {
+      double projection = 0.0;
+      for (std::size_t i = 0; i < candidate.size(); ++i) {
+        projection += axis[i] * candidate[i];
+      }
+      for (std::size_t i = 0; i < candidate.size(); ++i) {
+        candidate[i] -= projection * axis[i];
+      }
+    }
+    double norm = 0.0;
+    for (double value : candidate) {
+      norm += value * value;
+    }
+    norm = std::sqrt(norm);
+    if (norm < 1e-8) {
+      return;
+    }
+    for (double& value : candidate) {
+      value /= norm;
+    }
+    basis_.push_back(std::move(candidate));
+  }
+
+  void Project(std::span<double> vector) const {
+    for (const auto& axis : basis_) {
+      double projection = 0.0;
+      for (std::size_t i = 0; i < vector.size(); ++i) {
+        projection += axis[i] * vector[i];
+      }
+      for (std::size_t i = 0; i < vector.size(); ++i) {
+        vector[i] -= projection * axis[i];
+      }
+    }
+  }
+
+ private:
+  std::vector<std::vector<double>> basis_;
+};
+
+/// An orthonormal basis of the orthogonal complement of the span of \p rows
+/// in R^\p dimension: \p rows are orthonormalised, then the standard basis is
+/// swept for the directions outside their span.
+std::vector<std::vector<double>> ComplementBasis(const std::vector<std::vector<double>>& rows,
+                                                 std::size_t dimension) {
+  std::vector<std::vector<double>> orthonormal;
+  for (const auto& row : rows) {
+    std::vector<double> candidate(row.begin(), row.end());
+    for (const auto& axis : orthonormal) {
+      double projection = 0.0;
+      for (std::size_t i = 0; i < dimension; ++i) {
+        projection += axis[i] * candidate[i];
+      }
+      for (std::size_t i = 0; i < dimension; ++i) {
+        candidate[i] -= projection * axis[i];
+      }
+    }
+    double norm = 0.0;
+    for (double value : candidate) {
+      norm += value * value;
+    }
+    norm = std::sqrt(norm);
+    if (norm < 1e-8) {
+      continue;
+    }
+    for (double& value : candidate) {
+      value /= norm;
+    }
+    orthonormal.push_back(std::move(candidate));
+  }
+  const std::size_t target = dimension > orthonormal.size() ? dimension - orthonormal.size() : 0;
+  std::vector<std::vector<double>> complement;
+  complement.reserve(target);
+  for (std::size_t a = 0; a < dimension && complement.size() < target; ++a) {
+    std::vector<double> candidate(dimension, 0.0);
+    candidate[a] = 1.0;
+    for (const auto& axis : orthonormal) {
+      double projection = 0.0;
+      for (std::size_t i = 0; i < dimension; ++i) {
+        projection += axis[i] * candidate[i];
+      }
+      for (std::size_t i = 0; i < dimension; ++i) {
+        candidate[i] -= projection * axis[i];
+      }
+    }
+    for (const auto& axis : complement) {
+      double projection = 0.0;
+      for (std::size_t i = 0; i < dimension; ++i) {
+        projection += axis[i] * candidate[i];
+      }
+      for (std::size_t i = 0; i < dimension; ++i) {
+        candidate[i] -= projection * axis[i];
+      }
+    }
+    double norm = 0.0;
+    for (double value : candidate) {
+      norm += value * value;
+    }
+    norm = std::sqrt(norm);
+    if (norm < 1e-8) {
+      continue;
+    }
+    for (double& value : candidate) {
+      value /= norm;
+    }
+    complement.push_back(std::move(candidate));
+  }
+  return complement;
+}
+
 /// Evaluates energy and gradient at a Cartesian point and checks that the
 /// answer is usable: finite, complete, and with the right gradient size.
 Status EvaluateCartesian(Surface& surface, std::span<const double> at, std::size_t dimension,
@@ -986,6 +1188,18 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
     }
   }
   const bool invariant = options.invariance == Invariance::kRigidBody && !anyFrozen;
+  const auto fillFrozenForces = [&](std::span<const double> g) {
+    result.constraintForces.clear();
+    if (!anyFrozen) {
+      return;
+    }
+    for (const Constraint& constraint : options.constraints) {
+      const std::size_t atom = constraint.atoms[0];
+      for (std::size_t d = 0; d < 3; ++d) {
+        result.constraintForces.push_back(g[3 * atom + d]);
+      }
+    }
+  };
 
   // The start point.
   std::vector<double> x = original;
@@ -1104,6 +1318,7 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
       result.coordinates = x;
       result.energy = energy;
       result.gradient = rawGradient;
+      fillFrozenForces(rawGradient);
       return result;
     }
     if (iteration == options.maxIterations) {
@@ -1113,6 +1328,7 @@ OptimizationResult OptimizeLbfgs(Surface& surface, std::span<const double> start
       result.coordinates = x;
       result.energy = energy;
       result.gradient = rawGradient;
+      fillFrozenForces(rawGradient);
       return result;
     }
 
@@ -1374,26 +1590,61 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     }
     return OptimizeLbfgs(surface, start, atomicNumbers, atomCount, options);
   }
-  if (!options.constraints.empty()) {
-    // This release serves frozen atoms on the L-BFGS path only; the RFO
-    // paths and geometric constraints arrive with the constrained step.
-    for (const Constraint& constraint : options.constraints) {
-      const std::size_t used = ConstraintAtomCount(constraint.kind);
-      for (std::size_t i = 0; i < used; ++i) {
-        if (constraint.atoms[i] >= atomCount) {
-          result.reason = Reason::kInvalidInput;
-          result.status = StatusOf(result.reason);
-          result.message = "a constraint names an atom outside the geometry";
-          result.coordinates = std::vector<double>(start.begin(), start.end());
-          return result;
-        }
+  for (const Constraint& constraint : options.constraints) {
+    const std::size_t used = ConstraintAtomCount(constraint.kind);
+    for (std::size_t i = 0; i < used; ++i) {
+      if (constraint.atoms[i] >= atomCount) {
+        result.reason = Reason::kInvalidInput;
+        result.status = StatusOf(result.reason);
+        result.message = "a constraint names an atom outside the geometry";
+        result.coordinates = std::vector<double>(start.begin(), start.end());
+        return result;
       }
     }
+    if (constraint.kind != ConstraintKind::kFrozenAtom) {
+      for (std::size_t i = 0; i < used; ++i) {
+        for (std::size_t j = i + 1; j < used; ++j) {
+          if (constraint.atoms[i] == constraint.atoms[j]) {
+            result.reason = Reason::kInvalidInput;
+            result.status = StatusOf(result.reason);
+            result.message = "a constraint repeats an atom";
+            result.coordinates = std::vector<double>(start.begin(), start.end());
+            return result;
+          }
+        }
+      }
+      if (!std::isfinite(constraint.target)) {
+        result.reason = Reason::kInvalidInput;
+        result.status = StatusOf(result.reason);
+        result.message = "a constraint target is not finite";
+        result.coordinates = std::vector<double>(start.begin(), start.end());
+        return result;
+      }
+    }
+  }
+  if (saddle && !options.constraints.empty()) {
     result.reason = Reason::kConstraintsUnsupported;
     result.status = StatusOf(result.reason);
-    result.message = "constraints are served on the L-BFGS path only in this release";
+    result.message = "a transition-state search serves no constraints";
     result.coordinates = std::vector<double>(start.begin(), start.end());
     return result;
+  }
+  const double linearAngleBar = 175.0 * std::numbers::pi / 180.0;
+  for (const Constraint& constraint : options.constraints) {
+    if (constraint.kind != ConstraintKind::kDihedral) {
+      continue;
+    }
+    const double first =
+        AngleAt(start, constraint.atoms[0], constraint.atoms[1], constraint.atoms[2]);
+    const double second =
+        AngleAt(start, constraint.atoms[1], constraint.atoms[2], constraint.atoms[3]);
+    if (first > linearAngleBar || second > linearAngleBar) {
+      result.reason = Reason::kConstraintDegenerate;
+      result.status = StatusOf(result.reason);
+      result.message = "a dihedral constraint sits at a linear angle";
+      result.coordinates = std::vector<double>(start.begin(), start.end());
+      return result;
+    }
   }
 
   std::vector<double> coordinates(start.begin(), start.end());
@@ -1458,15 +1709,43 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     return result;
   }
 
+  const bool constrained = !options.constraints.empty();
   const bool internal =
-      options.coordinates == Coordinates::kRedundantInternal || tric;
+      options.coordinates == Coordinates::kRedundantInternal || tric || constrained;
   const bool projectRigid = options.invariance == Invariance::kRigidBody;
+  std::vector<RequiredPrimitive> requiredPrimitives;
+  if (constrained) {
+    for (const Constraint& constraint : options.constraints) {
+      if (constraint.kind == ConstraintKind::kFrozenAtom) {
+        for (std::size_t d = 0; d < 3; ++d) {
+          RequiredPrimitive entry;
+          entry.kind = PrimitiveKind::kCartesian;
+          entry.atoms = {d, constraint.atoms[0], 0, 0};
+          requiredPrimitives.push_back(entry);
+        }
+      } else {
+        RequiredPrimitive entry;
+        entry.kind = ConstraintPrimitiveKind(constraint.kind);
+        for (std::size_t i = 0; i < 4; ++i) {
+          entry.atoms[i] = constraint.atoms[i];
+        }
+        requiredPrimitives.push_back(entry);
+      }
+    }
+  }
+  CoordinateOptions coordinateOptions;
+  coordinateOptions.tric = tric;
+  coordinateOptions.bonds = options.bonds;
+  if (constrained && options.coordinates == Coordinates::kCartesian) {
+    coordinateOptions.cartesian = true;
+    coordinateOptions.tric = false;
+  }
+  if (constrained) {
+    coordinateOptions.required = requiredPrimitives;
+  }
   InternalCoordinates internals;
   if (internal) {
     std::string creationMessage;
-    CoordinateOptions coordinateOptions;
-    coordinateOptions.tric = tric;
-    coordinateOptions.bonds = options.bonds;
     const Status created =
         InternalCoordinates::Create(atomicNumbers, coordinates, coordinateOptions, internals,
                                     creationMessage);
@@ -1478,6 +1757,103 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       return result;
     }
   }
+
+  std::vector<std::size_t> equationPrimitive;
+  std::vector<bool> equationDihedral;
+  std::vector<double> equationTarget;
+  std::vector<std::size_t> equationConstraint;
+  std::vector<std::size_t> frozenAtoms;
+  const auto buildConstraintEquations = [&]() {
+    equationPrimitive.clear();
+    equationDihedral.clear();
+    equationTarget.clear();
+    equationConstraint.clear();
+    frozenAtoms.clear();
+    if (!constrained) {
+      return;
+    }
+    std::vector<bool> frozen(atomCount, false);
+    for (std::size_t ci = 0; ci < options.constraints.size(); ++ci) {
+      const Constraint& constraint = options.constraints[ci];
+      if (constraint.kind == ConstraintKind::kFrozenAtom) {
+        const std::size_t atom = constraint.atoms[0];
+        frozen[atom] = true;
+        for (std::size_t d = 0; d < 3; ++d) {
+          equationPrimitive.push_back(FindConstraintPrimitive(
+              internals, PrimitiveKind::kCartesian, {d, atom, 0, 0}));
+          equationDihedral.push_back(false);
+          equationTarget.push_back(start[3 * atom + d]);
+          equationConstraint.push_back(ci);
+        }
+      } else {
+        std::array<std::size_t, 4> atoms{};
+        for (std::size_t i = 0; i < 4; ++i) {
+          atoms[i] = constraint.atoms[i];
+        }
+        equationPrimitive.push_back(
+            FindConstraintPrimitive(internals, ConstraintPrimitiveKind(constraint.kind), atoms));
+        equationDihedral.push_back(constraint.kind == ConstraintKind::kDihedral);
+        equationTarget.push_back(constraint.target);
+        equationConstraint.push_back(ci);
+      }
+    }
+    for (std::size_t atom = 0; atom < atomCount; ++atom) {
+      if (frozen[atom]) {
+        frozenAtoms.push_back(atom);
+      }
+    }
+  };
+  buildConstraintEquations();
+  if (constrained) {
+    for (std::size_t index : equationPrimitive) {
+      if (index >= internals.PrimitiveCount()) {
+        result.reason = Reason::kInvalidInput;
+        result.status = StatusOf(result.reason);
+        result.message = "a constraint primitive is missing from the coordinate set";
+        result.coordinates = coordinates;
+        return result;
+      }
+    }
+  }
+  const auto fillConstraintForces = [&](std::span<const double> at, std::span<const double> g) {
+    result.constraintForces.clear();
+    if (!constrained) {
+      return;
+    }
+    InternalMetric metric;
+    std::string forceMessage;
+    if (internals.Metric(at, metric, forceMessage) != Status::kOk) {
+      return;
+    }
+    const std::size_t equations = equationPrimitive.size();
+    const std::size_t dim = g.size();
+    if (dim != dimension) {
+      return;
+    }
+    std::vector<double> gram(equations * equations, 0.0);
+    std::vector<double> rhs(equations, 0.0);
+    for (std::size_t k = 0; k < equations; ++k) {
+      const double* rowK = &metric.wilsonB[equationPrimitive[k] * dim];
+      for (std::size_t l = 0; l < equations; ++l) {
+        const double* rowL = &metric.wilsonB[equationPrimitive[l] * dim];
+        double sum = 0.0;
+        for (std::size_t d = 0; d < dim; ++d) {
+          sum += rowK[d] * rowL[d];
+        }
+        gram[k * equations + l] = sum;
+      }
+      double sum = 0.0;
+      for (std::size_t d = 0; d < dim; ++d) {
+        sum += rowK[d] * g[d];
+      }
+      rhs[k] = sum;
+    }
+    if (!CholeskyFactor(gram, equations)) {
+      return;
+    }
+    CholeskySolve(gram, equations, rhs);
+    result.constraintForces = std::move(rhs);
+  };
 
   std::vector<double> finiteDifferenceStartHessian;
   if (saddle && options.initialHessian.empty()) {
@@ -1683,6 +2059,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   double previousEnergyChange = 0.0;
   std::size_t consecutiveRejections = 0;
   std::size_t consecutiveBoundRejections = 0;
+  std::vector<double> constraintResidualHistory;
 
   for (std::size_t iteration = 0; iteration <= options.maxIterations; ++iteration) {
     if (tric) {
@@ -1712,8 +2089,35 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       }
       haveMetric = true;
     }
+    double constraintResidual = 0.0;
+    std::vector<double> constraintDelta;
+    if (constrained) {
+      constraintDelta.assign(equationPrimitive.size(), 0.0);
+      const std::vector<double> values = internals.Values(coordinates);
+      for (std::size_t k = 0; k < equationPrimitive.size(); ++k) {
+        double difference = equationTarget[k] - values[equationPrimitive[k]];
+        if (equationDihedral[k]) {
+          difference = std::remainder(difference, 2.0 * std::numbers::pi);
+        }
+        constraintDelta[k] = difference;
+        constraintResidual = std::max(constraintResidual, std::abs(difference));
+      }
+    }
     std::vector<double> projectedGradient(gradient.begin(), gradient.end());
-    if (projectRigid) {
+    if (constrained) {
+      RowProjector projector;
+      for (std::size_t k = 0; k < equationPrimitive.size(); ++k) {
+        projector.AddRow(std::span<const double>(
+            &metric.wilsonB[equationPrimitive[k] * dimension], dimension));
+      }
+      if (projectRigid) {
+        const RigidProjector rigid(coordinates);
+        for (const auto& axis : rigid.Basis()) {
+          projector.AddRow(axis);
+        }
+      }
+      projector.Project(projectedGradient);
+    } else if (projectRigid) {
       const RigidProjector projector(coordinates);
       projector.Project(projectedGradient);
     }
@@ -1746,6 +2150,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     row.rmsStep = measurements.rmsStep;
     row.trustRadius = trustRadius;
     row.actual = previousEnergyChange;
+    row.constraintResidual = constraintResidual;
     row.fingerprint = fingerprint;
     row.hessianSource = source;
     if (haveMetric) {
@@ -1758,7 +2163,8 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
     result.trajectory.push_back(row);
 
     if (Converged(measurements, criteria, iteration > 0, previousEnergyChange) &&
-        (!saddle || (saddleEigen && saddleEigen->negative == 1))) {
+        (!saddle || (saddleEigen && saddleEigen->negative == 1)) &&
+        constraintResidual <= options.constraintTolerance) {
       if (saddle) {
         // The gate: an exact Hessian at the point, with exactly one imaginary
         // mode. An updated Hessian can carry a wrong-sign eigenvalue for many
@@ -1891,6 +2297,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       result.coordinates = coordinates;
       result.energy = energy;
       result.gradient = gradient;
+      fillConstraintForces(result.coordinates, result.gradient);
       return result;
     }
     if (iteration == options.maxIterations) {
@@ -1921,32 +2328,229 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         }
         gd[k] = sum;
       }
-      RfoStep rfo;
-      if (saddle) {
-        rfo = SaddleStep(*saddleEigen, gd, active, trustRadius, followedIndex);
-      } else {
-        const std::vector<double> hd = buildDelocalisedHessian(metric);
-        rfo = RestrictedStep(hd, gd, active, trustRadius);
-      }
-      if (!rfo.ok) {
-        result.status = Status::kNotConverged;
-        result.reason = Reason::kEigenFailure;
-        result.message = "the step's eigen-decomposition did not converge";
-        result.coordinates = coordinates;
-        result.energy = energy;
-        result.gradient = gradient;
-        return result;
-      }
-      negative = rfo.negative;
-      predicted = rfo.predicted;
-      stepNorm = NormOf(rfo.step);
       std::vector<double> dq(n, 0.0);
-      for (std::size_t r = 0; r < n; ++r) {
-        double sum = 0.0;
-        for (std::size_t k = 0; k < active; ++k) {
-          sum += metric.delocalised[r * active + k] * rfo.step[k];
+      if (constrained) {
+        const std::size_t equations = equationPrimitive.size();
+        std::vector<std::vector<double>> constraintRows(
+            equations, std::vector<double>(active, 0.0));
+        for (std::size_t k = 0; k < equations; ++k) {
+          for (std::size_t a = 0; a < active; ++a) {
+            constraintRows[k][a] = metric.delocalised[equationPrimitive[k] * active + a];
+          }
         }
-        dq[r] = sum;
+        std::vector<double> gram(equations * equations, 0.0);
+        double trace = 0.0;
+        for (std::size_t k = 0; k < equations; ++k) {
+          for (std::size_t l = 0; l < equations; ++l) {
+            double sum = 0.0;
+            for (std::size_t a = 0; a < active; ++a) {
+              sum += constraintRows[k][a] * constraintRows[l][a];
+            }
+            gram[k * equations + l] = sum;
+          }
+          trace += gram[k * equations + k];
+        }
+        std::vector<double> gramValues;
+        std::vector<double> gramVectors;
+        std::vector<double> gramCopy = gram;
+        if (!internal::SymmetricEigen(gramCopy, equations, gramValues, gramVectors)) {
+          result.status = Status::kNotConverged;
+          result.reason = Reason::kEigenFailure;
+          result.message = "the constraint Gram matrix's eigen-decomposition did not converge";
+          result.coordinates = coordinates;
+          result.energy = energy;
+          result.gradient = gradient;
+          return result;
+        }
+        if (gramValues[0] < 1e-8 * std::max(1.0, trace)) {
+          const bool infeasible = iteration > 0 && constraintResidual > 1e-6;
+          result.reason =
+              infeasible ? Reason::kConstraintInfeasible : Reason::kConstraintDependent;
+          result.status = StatusOf(result.reason);
+          if (infeasible) {
+            result.message = "the constraint set became dependent with residual " +
+                             std::to_string(constraintResidual);
+          } else {
+            std::vector<std::size_t> involved;
+            for (std::size_t k = 0; k < equations; ++k) {
+              if (std::abs(gramVectors[k * equations]) > 0.1) {
+                const std::size_t ci = equationConstraint[k];
+                if (std::find(involved.begin(), involved.end(), ci) == involved.end()) {
+                  involved.push_back(ci);
+                }
+              }
+            }
+            std::sort(involved.begin(), involved.end());
+            std::string names;
+            for (std::size_t index : involved) {
+              if (!names.empty()) {
+                names += ", ";
+              }
+              names += std::to_string(index);
+            }
+            result.message = "the constraint set is linearly dependent (constraints " + names + ")";
+          }
+          result.coordinates = coordinates;
+          result.energy = energy;
+          result.gradient = gradient;
+          return result;
+        }
+        constraintResidualHistory.push_back(constraintResidual);
+        if (constraintResidualHistory.size() > 20 && constraintResidualHistory.back() > 1e-6) {
+          const std::size_t total = constraintResidualHistory.size();
+          double recent = std::numeric_limits<double>::max();
+          double before = std::numeric_limits<double>::max();
+          for (std::size_t i = total - 20; i < total; ++i) {
+            recent = std::min(recent, constraintResidualHistory[i]);
+          }
+          for (std::size_t i = 0; i + 20 < total; ++i) {
+            before = std::min(before, constraintResidualHistory[i]);
+          }
+          if (recent > 0.9 * before) {
+            result.reason = Reason::kConstraintInfeasible;
+            result.status = StatusOf(result.reason);
+            result.message =
+                "the constraint residual stalled at " + std::to_string(constraintResidual);
+            result.coordinates = coordinates;
+            result.energy = energy;
+            result.gradient = gradient;
+            fillConstraintForces(result.coordinates, result.gradient);
+            return result;
+          }
+        }
+        // The correction step s_c = C Gamma^-1 delta, capped to R / 2.
+        std::vector<double> multipliers(equations, 0.0);
+        for (std::size_t mode = 0; mode < equations; ++mode) {
+          double weight = 0.0;
+          for (std::size_t k = 0; k < equations; ++k) {
+            weight += gramVectors[k * equations + mode] * constraintDelta[k];
+          }
+          weight /= gramValues[mode];
+          for (std::size_t k = 0; k < equations; ++k) {
+            multipliers[k] += gramVectors[k * equations + mode] * weight;
+          }
+        }
+        std::vector<double> correction(active, 0.0);
+        for (std::size_t a = 0; a < active; ++a) {
+          double sum = 0.0;
+          for (std::size_t k = 0; k < equations; ++k) {
+            sum += constraintRows[k][a] * multipliers[k];
+          }
+          correction[a] = sum;
+        }
+        double correctionNorm = NormOf(correction);
+        if (correctionNorm > 0.5 * trustRadius) {
+          const double scale = 0.5 * trustRadius / correctionNorm;
+          for (double& value : correction) {
+            value *= scale;
+          }
+          correctionNorm = NormOf(correction);
+        }
+        const std::vector<double> hd = buildDelocalisedHessian(metric);
+        std::vector<double> shifted = gd;
+        for (std::size_t a = 0; a < active; ++a) {
+          double sum = 0.0;
+          for (std::size_t b = 0; b < active; ++b) {
+            sum += hd[a * active + b] * correction[b];
+          }
+          shifted[a] += sum;
+        }
+        const std::vector<std::vector<double>> freeBasis =
+            ComplementBasis(constraintRows, active);
+        const std::size_t freeCount = freeBasis.size();
+        std::vector<double> freeGradient(freeCount, 0.0);
+        std::vector<std::vector<double>> hessianOnBasis(freeCount,
+                                                        std::vector<double>(active, 0.0));
+        for (std::size_t j = 0; j < freeCount; ++j) {
+          double dot = 0.0;
+          for (std::size_t a = 0; a < active; ++a) {
+            dot += freeBasis[j][a] * shifted[a];
+          }
+          freeGradient[j] = dot;
+          for (std::size_t a = 0; a < active; ++a) {
+            double sum = 0.0;
+            for (std::size_t b = 0; b < active; ++b) {
+              sum += hd[a * active + b] * freeBasis[j][b];
+            }
+            hessianOnBasis[j][a] = sum;
+          }
+        }
+        std::vector<double> freeHessian(freeCount * freeCount, 0.0);
+        for (std::size_t j = 0; j < freeCount; ++j) {
+          for (std::size_t l = 0; l < freeCount; ++l) {
+            double sum = 0.0;
+            for (std::size_t a = 0; a < active; ++a) {
+              sum += freeBasis[l][a] * hessianOnBasis[j][a];
+            }
+            freeHessian[j * freeCount + l] = sum;
+          }
+        }
+        const double remaining =
+            std::sqrt(std::max(trustRadius * trustRadius - correctionNorm * correctionNorm,
+                               (0.1 * trustRadius) * (0.1 * trustRadius)));
+        const RfoStep rfo = RestrictedStep(freeHessian, freeGradient, freeCount, remaining);
+        if (!rfo.ok) {
+          result.status = Status::kNotConverged;
+          result.reason = Reason::kEigenFailure;
+          result.message = "the step's eigen-decomposition did not converge";
+          result.coordinates = coordinates;
+          result.energy = energy;
+          result.gradient = gradient;
+          return result;
+        }
+        negative = rfo.negative;
+        std::vector<double> total = correction;
+        for (std::size_t j = 0; j < freeCount; ++j) {
+          for (std::size_t a = 0; a < active; ++a) {
+            total[a] += freeBasis[j][a] * rfo.step[j];
+          }
+        }
+        double linear = 0.0;
+        double quadratic = 0.0;
+        for (std::size_t a = 0; a < active; ++a) {
+          double sum = 0.0;
+          for (std::size_t b = 0; b < active; ++b) {
+            sum += hd[a * active + b] * total[b];
+          }
+          quadratic += total[a] * sum;
+          linear += gd[a] * total[a];
+        }
+        predicted = linear + 0.5 * quadratic;
+        stepNorm = NormOf(total);
+        for (std::size_t r = 0; r < n; ++r) {
+          double sum = 0.0;
+          for (std::size_t a = 0; a < active; ++a) {
+            sum += metric.delocalised[r * active + a] * total[a];
+          }
+          dq[r] = sum;
+        }
+      } else {
+        RfoStep rfo;
+        if (saddle) {
+          rfo = SaddleStep(*saddleEigen, gd, active, trustRadius, followedIndex);
+        } else {
+          const std::vector<double> hd = buildDelocalisedHessian(metric);
+          rfo = RestrictedStep(hd, gd, active, trustRadius);
+        }
+        if (!rfo.ok) {
+          result.status = Status::kNotConverged;
+          result.reason = Reason::kEigenFailure;
+          result.message = "the step's eigen-decomposition did not converge";
+          result.coordinates = coordinates;
+          result.energy = energy;
+          result.gradient = gradient;
+          return result;
+        }
+        negative = rfo.negative;
+        predicted = rfo.predicted;
+        stepNorm = NormOf(rfo.step);
+        for (std::size_t r = 0; r < n; ++r) {
+          double sum = 0.0;
+          for (std::size_t k = 0; k < active; ++k) {
+            sum += metric.delocalised[r * active + k] * rfo.step[k];
+          }
+          dq[r] = sum;
+        }
       }
       std::vector<double> trial;
       const Status backStatus =
@@ -1961,6 +2565,13 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         result.energy = energy;
         result.gradient = gradient;
         return result;
+      }
+      if (constrained) {
+        for (std::size_t atom : frozenAtoms) {
+          for (std::size_t d = 0; d < 3; ++d) {
+            trial[3 * atom + d] = start[3 * atom + d];
+          }
+        }
       }
       for (std::size_t i = 0; i < dimension; ++i) {
         cartesianStep[i] = trial[i] - coordinates[i];
@@ -2135,6 +2746,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
         result.coordinates = coordinates;
         result.energy = energy;
         result.gradient = gradient;
+        fillConstraintForces(result.coordinates, result.gradient);
         return result;
       }
       continue;
@@ -2229,11 +2841,11 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       // keeps its role and is transformed again with the K term at the rebuilt
       // geometry; without one the model Hessian is rebuilt.
       std::string rebuildMessage;
-      CoordinateOptions coordinateOptions;
-      coordinateOptions.tric = tric;
-      coordinateOptions.bonds = options.bonds;
       if (InternalCoordinates::Create(atomicNumbers, coordinates, coordinateOptions, internals,
                                       rebuildMessage) == Status::kOk) {
+        if (constrained) {
+          buildConstraintEquations();
+        }
         std::vector<double> rebuilt;
         bool transformed = false;
         if (!startHessian.empty()) {
@@ -2261,6 +2873,7 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
   result.coordinates = coordinates;
   result.energy = energy;
   result.gradient = gradient;
+  fillConstraintForces(result.coordinates, result.gradient);
   return result;
 }
 

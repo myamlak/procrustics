@@ -439,4 +439,28 @@ std::vector<double> SpcFwStart(std::size_t molecules, unsigned seed) {
   return out;
 }
 
+ValenceForceField ChainForceField() {
+  const double theta0 = 100.0 * std::numbers::pi / 180.0;
+  const double phi0 = 110.0 * std::numbers::pi / 180.0;
+  std::vector<ValenceTerm> terms = {
+      {ValenceTerm::Kind::kBond, {0, 1}, {0.5, 1.82}},
+      {ValenceTerm::Kind::kBond, {1, 2}, {0.4, 2.74}},
+      {ValenceTerm::Kind::kBond, {2, 3}, {0.5, 1.82}},
+      {ValenceTerm::Kind::kAngle, {0, 1, 2}, {0.15, theta0}},
+      {ValenceTerm::Kind::kAngle, {1, 2, 3}, {0.15, theta0}},
+      {ValenceTerm::Kind::kTorsion, {0, 1, 2, 3}, {0.01, 1.0, phi0}},
+  };
+  return ValenceForceField({1, 8, 8, 1}, std::move(terms));
+}
+
+std::vector<double> ChainStart() {
+  const std::array<double, 12> angstrom = {0.95, 0.0,  -0.3, 0.0,  0.0,  0.0,
+                                           0.0,  0.0,  1.45, -0.80, 0.55, 1.75};
+  std::vector<double> coordinates(angstrom.size());
+  for (std::size_t i = 0; i < angstrom.size(); ++i) {
+    coordinates[i] = angstrom[i] * kAngstromToBohr;
+  }
+  return coordinates;
+}
+
 }  // namespace procrustics::testing

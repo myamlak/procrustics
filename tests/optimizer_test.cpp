@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <numbers>
 #include <span>
 #include <sstream>
@@ -276,6 +278,43 @@ class DiagnosticRefusingSurface final : public Surface {
   Surface& inner_;
 };
 
+/// A Surface that adds k (r_01 - target)^2 to another surface's energy: the
+/// penalty control that must leave the bond residual far above the constraint
+/// bar.
+class PenaltySurface final : public Surface {
+ public:
+  PenaltySurface(Surface& inner, double target, double k)
+      : inner_(inner), target_(target), k_(k) {}
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    const Status status = inner_.Evaluate(coordinates, request, point, message);
+    if (status != Status::kOk) {
+      return status;
+    }
+    double difference[3];
+    for (std::size_t d = 0; d < 3; ++d) {
+      difference[d] = coordinates[d] - coordinates[3 + d];
+    }
+    const double r = std::sqrt(difference[0] * difference[0] + difference[1] * difference[1] +
+                               difference[2] * difference[2]);
+    point.energy += k_ * (r - target_) * (r - target_);
+    if (HasRequest(point.fulfilled, Request::kGradient) && point.gradient.size() >= 6) {
+      const double weight = 2.0 * k_ * (r - target_) / r;
+      for (std::size_t d = 0; d < 3; ++d) {
+        point.gradient[d] += weight * difference[d];
+        point.gradient[3 + d] -= weight * difference[d];
+      }
+    }
+    return Status::kOk;
+  }
+
+ private:
+  Surface& inner_;
+  double target_ = 0.0;
+  double k_ = 0.0;
+};
+
 /// A Surface whose energy is not finite: numbers the optimiser must refuse
 /// rather than use.
 class NonFiniteSurface final : public Surface {
@@ -488,6 +527,116 @@ double LargestForce(std::span<const double> gradient) {
     largest = std::max(largest, std::abs(value));
   }
   return largest;
+}
+
+/// The distance between atoms \p i and \p j.
+double PairDistance(std::span<const double> x, std::size_t i, std::size_t j) {
+  double sum = 0.0;
+  for (std::size_t d = 0; d < 3; ++d) {
+    const double difference = x[3 * i + d] - x[3 * j + d];
+    sum += difference * difference;
+  }
+  return std::sqrt(sum);
+}
+
+/// The angle i-j-k at \p x, in radians.
+double ValenceAngle(std::span<const double> x, std::size_t i, std::size_t j, std::size_t k) {
+  double u[3];
+  double v[3];
+  for (std::size_t d = 0; d < 3; ++d) {
+    u[d] = x[3 * i + d] - x[3 * j + d];
+    v[d] = x[3 * k + d] - x[3 * j + d];
+  }
+  const double uu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+  const double vv = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+  const double uv = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+  return std::acos(std::clamp(uv / std::sqrt(uu * vv), -1.0, 1.0));
+}
+
+/// The dihedral i-j-k-l at \p x, in radians, in the library's convention.
+double TorsionAngle(std::span<const double> x, std::size_t i, std::size_t j, std::size_t k,
+                    std::size_t l) {
+  const std::array<double, 3> ri{x[3 * i], x[3 * i + 1], x[3 * i + 2]};
+  const std::array<double, 3> rj{x[3 * j], x[3 * j + 1], x[3 * j + 2]};
+  const std::array<double, 3> rk{x[3 * k], x[3 * k + 1], x[3 * k + 2]};
+  const std::array<double, 3> rl{x[3 * l], x[3 * l + 1], x[3 * l + 2]};
+  std::array<double, 3> b0{};
+  std::array<double, 3> b1{};
+  std::array<double, 3> b2{};
+  for (std::size_t d = 0; d < 3; ++d) {
+    b0[d] = ri[d] - rj[d];
+    b1[d] = rk[d] - rj[d];
+    b2[d] = rl[d] - rk[d];
+  }
+  const double length = std::sqrt(b1[0] * b1[0] + b1[1] * b1[1] + b1[2] * b1[2]);
+  std::array<double, 3> axis{};
+  for (std::size_t d = 0; d < 3; ++d) {
+    axis[d] = b1[d] / length;
+  }
+  double b0Axis = 0.0;
+  double b2Axis = 0.0;
+  for (std::size_t d = 0; d < 3; ++d) {
+    b0Axis += b0[d] * axis[d];
+    b2Axis += b2[d] * axis[d];
+  }
+  std::array<double, 3> v{};
+  std::array<double, 3> w{};
+  for (std::size_t d = 0; d < 3; ++d) {
+    v[d] = b0[d] - b0Axis * axis[d];
+    w[d] = b2[d] - b2Axis * axis[d];
+  }
+  const double axisCrossV[3] = {axis[1] * v[2] - axis[2] * v[1],
+                                axis[2] * v[0] - axis[0] * v[2],
+                                axis[0] * v[1] - axis[1] * v[0]};
+  return std::atan2(axisCrossV[0] * w[0] + axisCrossV[1] * w[1] + axisCrossV[2] * w[2],
+                    v[0] * w[0] + v[1] * w[1] + v[2] * w[2]);
+}
+
+/// The Morse pair energy D ((1 - exp(-a (r - re)))^2 - 1).
+double MorseEnergy(double r, double dissociation, double range, double reference) {
+  const double exponential = std::exp(-range * (r - reference));
+  return dissociation * ((1.0 - exponential) * (1.0 - exponential) - 1.0);
+}
+
+/// The minimum of a unimodal function on [low, high] by golden-section
+/// search.
+template <typename Function>
+double GoldenSectionMinimum(Function function, double low, double high) {
+  const double ratio = (std::sqrt(5.0) - 1.0) / 2.0;
+  double a = low;
+  double b = high;
+  double c = b - ratio * (b - a);
+  double d = a + ratio * (b - a);
+  double fc = function(c);
+  double fd = function(d);
+  for (int iteration = 0; iteration < 200 && b - a > 1e-14; ++iteration) {
+    if (fc < fd) {
+      b = d;
+      d = c;
+      fd = fc;
+      c = b - ratio * (b - a);
+      fc = function(c);
+    } else {
+      a = c;
+      c = d;
+      fc = fd;
+      d = a + ratio * (b - a);
+      fd = function(d);
+    }
+  }
+  return function(0.5 * (a + b));
+}
+
+/// The distorted Morse triatomic start the constraint gates use: the
+/// equilateral minimum plus a fixed displacement.
+std::vector<double> MorseConstrainedStart() {
+  const testing::MorseTriatomicSurface morse(0.1, 1.0, 2.0);
+  std::vector<double> start = morse.ReferenceGeometry();
+  const double shift[9] = {0.1, -0.2, 0.05, 0.3, 0.1, -0.1, -0.2, 0.25, 0.1};
+  for (std::size_t i = 0; i < 9; ++i) {
+    start[i] += shift[i];
+  }
+  return start;
 }
 
 /// The reduced-unit LJ oracle profile: forces at 0.3 * dist * lambda_min and
@@ -1175,12 +1324,14 @@ TEST(Optimizer, FrozenAtomsStayBitForBitInLbfgs) {
   RecordProperty("lbfgs_frozen_energy", std::to_string(result.energy));
 }
 
-TEST(Optimizer, RefusesGeometricConstraintsAndConstraintsOffLbfgs) {
-  // L5: a geometric constraint on the L-BFGS path is refused with
-  // kConstraintsUnsupported; the RFO paths refuse constraints too in this
-  // release; an atom index outside the geometry is invalid input.
+TEST(Optimizer, RefusesUnsupportedConstraintsAndInvalidConstraintInput) {
+  // L5: a geometric constraint on the L-BFGS path, and any constraint on a
+  // transition-state search, is refused with kConstraintsUnsupported; an atom
+  // index outside the geometry, a repeated atom and a non-finite target are
+  // invalid input.
   testing::ValenceForceField water = testing::WaterForceField();
   const std::vector<double> start = testing::WaterStart();
+  const std::vector<int> waterAtoms = {8, 1, 1};
   Constraint distance;
   distance.kind = ConstraintKind::kDistance;
   distance.atoms = {0, 1, 0, 0};
@@ -1188,23 +1339,52 @@ TEST(Optimizer, RefusesGeometricConstraintsAndConstraintsOffLbfgs) {
   OptimizerOptions lbfgs;
   lbfgs.coordinates = Coordinates::kCartesianLbfgs;
   lbfgs.constraints = {distance};
-  const std::vector<int> waterAtoms = {8, 1, 1};
   const OptimizationResult refusedLbfgs = Optimize(water, start, waterAtoms, lbfgs);
   EXPECT_EQ(refusedLbfgs.status, Status::kUnsupported);
   EXPECT_EQ(refusedLbfgs.reason, Reason::kConstraintsUnsupported);
-  OptimizerOptions rfo;
-  rfo.constraints = {distance};
-  const OptimizationResult refusedRfo = Optimize(water, start, waterAtoms, rfo);
-  EXPECT_EQ(refusedRfo.status, Status::kUnsupported);
-  EXPECT_EQ(refusedRfo.reason, Reason::kConstraintsUnsupported);
-  OptimizerOptions invalid;
-  invalid.coordinates = Coordinates::kCartesianLbfgs;
+
+  const testing::MorseTriatomicSurface morse(0.2, 1.0, 2.0);
+  ModelAdapter saddleSurface(morse, 9);
+  const std::vector<double> morseStart = morse.ReferenceGeometry();
+  const std::vector<int> morseAtoms = {8, 1, 1};
+  OptimizerOptions saddleOptions;
+  saddleOptions.coordinates = Coordinates::kRedundantInternal;
+  saddleOptions.target = Target::kTransitionState;
+  saddleOptions.constraints = {distance};
+  const OptimizationResult refusedSaddle =
+      Optimize(saddleSurface, morseStart, morseAtoms, saddleOptions);
+  EXPECT_EQ(refusedSaddle.status, Status::kUnsupported);
+  EXPECT_EQ(refusedSaddle.reason, Reason::kConstraintsUnsupported);
+
   Constraint outside;
   outside.kind = ConstraintKind::kFrozenAtom;
   outside.atoms = {7, 0, 0, 0};
+  OptimizerOptions invalid;
+  invalid.coordinates = Coordinates::kCartesianLbfgs;
   invalid.constraints = {outside};
   const OptimizationResult refusedInvalid = Optimize(water, start, waterAtoms, invalid);
   EXPECT_EQ(refusedInvalid.reason, Reason::kInvalidInput);
+  OptimizerOptions rfoOutside;
+  rfoOutside.constraints = {outside};
+  const OptimizationResult refusedRfoOutside = Optimize(water, start, waterAtoms, rfoOutside);
+  EXPECT_EQ(refusedRfoOutside.reason, Reason::kInvalidInput);
+
+  Constraint repeated;
+  repeated.kind = ConstraintKind::kAngle;
+  repeated.atoms = {0, 1, 0, 0};
+  repeated.target = 1.5;
+  OptimizerOptions repeatedOptions;
+  repeatedOptions.constraints = {repeated};
+  const OptimizationResult refusedRepeated = Optimize(water, start, waterAtoms, repeatedOptions);
+  EXPECT_EQ(refusedRepeated.reason, Reason::kInvalidInput);
+
+  Constraint nonFinite = distance;
+  nonFinite.target = std::numeric_limits<double>::quiet_NaN();
+  OptimizerOptions nonFiniteOptions;
+  nonFiniteOptions.constraints = {nonFinite};
+  const OptimizationResult refusedNonFinite =
+      Optimize(water, start, waterAtoms, nonFiniteOptions);
+  EXPECT_EQ(refusedNonFinite.reason, Reason::kInvalidInput);
 }
 
 TEST(Optimizer, TrustCollapseNeedsRejectionsThatReachedTheTrustRadius) {
@@ -1659,6 +1839,406 @@ TEST(Optimizer, RefusesASaddleStartWithoutNegativeCurvature) {
   EXPECT_EQ(result.status, Status::kInvalidArgument);
   EXPECT_EQ(result.reason, Reason::kInvalidStart);
   EXPECT_FALSE(result.message.empty());
+}
+
+// --- Constraints: the K ladder ----------------------------------------------
+
+const Coordinates kRfoSystems[] = {Coordinates::kCartesian, Coordinates::kRedundantInternal,
+                                   Coordinates::kTric};
+const char* const kRfoSystemNames[] = {"cartesian", "redundant", "tric"};
+
+/// The ladder row a constrained minimisation records for one system.
+std::vector<std::pair<std::string, std::string>> ConstraintRow(
+    const std::string& gate, const char* system, const OptimizationResult& result,
+    double energyError) {
+  std::vector<std::pair<std::string, std::string>> properties;
+  const std::string prefix = gate + "_" + system;
+  properties.emplace_back(prefix + "_steps", std::to_string(result.trajectory.size() - 1));
+  properties.emplace_back(prefix + "_calls", std::to_string(result.surfaceCalls));
+  properties.emplace_back(prefix + "_rejected", std::to_string(result.notes.rejectedSteps));
+  properties.emplace_back(prefix + "_bt_fallbacks",
+                          std::to_string(result.notes.backTransformFallbacks));
+  properties.emplace_back(prefix + "_gradient_only",
+                          std::to_string(result.notes.gradientOnlySteps));
+  properties.emplace_back(prefix + "_residual",
+                          std::to_string(result.trajectory.empty()
+                                             ? 0.0
+                                             : result.trajectory.back().constraintResidual));
+  properties.emplace_back(prefix + "_energy_error", std::to_string(energyError));
+  return properties;
+}
+
+Constraint DistanceConstraint(std::uint32_t i, std::uint32_t j, double target) {
+  Constraint constraint;
+  constraint.kind = ConstraintKind::kDistance;
+  constraint.atoms = {i, j, 0, 0};
+  constraint.target = target;
+  return constraint;
+}
+
+Constraint AngleConstraint(std::uint32_t i, std::uint32_t j, std::uint32_t k, double target) {
+  Constraint constraint;
+  constraint.kind = ConstraintKind::kAngle;
+  constraint.atoms = {i, j, k, 0};
+  constraint.target = target;
+  return constraint;
+}
+
+Constraint DihedralConstraint(std::uint32_t i, std::uint32_t j, std::uint32_t k, std::uint32_t l,
+                              double target) {
+  Constraint constraint;
+  constraint.kind = ConstraintKind::kDihedral;
+  constraint.atoms = {i, j, k, l};
+  constraint.target = target;
+  return constraint;
+}
+
+Constraint FrozenConstraint(std::uint32_t atom) {
+  Constraint constraint;
+  constraint.kind = ConstraintKind::kFrozenAtom;
+  constraint.atoms = {atom, 0, 0, 0};
+  return constraint;
+}
+
+TEST(Optimizer, HoldsAConstrainedBondInEverySystem) {
+  // K1: Morse triatomic with the distance 0-1 held at 2.5 Bohr. The exact
+  // energy is V(2.5) - 2D: the other two bonds sit at r_e.
+  constexpr double kD = 0.1;
+  constexpr double kA = 1.0;
+  constexpr double kRe = 2.0;
+  const testing::MorseTriatomicSurface morse(kD, kA, kRe);
+  const std::vector<double> start = MorseConstrainedStart();
+  const std::vector<int> atoms = {1, 1, 1};
+  const double exact = MorseEnergy(2.5, kD, kA, kRe) - 2.0 * kD;
+  EXPECT_DOUBLE_EQ(OptimizerOptions{}.constraintTolerance, 1e-8);
+  for (std::size_t k = 0; k < 3; ++k) {
+    ModelAdapter surface(morse, 9);
+    OptimizerOptions options;
+    options.coordinates = kRfoSystems[k];
+    options.profile = Profile::kVeryTight;
+    options.constraints = {DistanceConstraint(0, 1, 2.5)};
+    const OptimizationResult result = Optimize(surface, start, atoms, options);
+    ASSERT_EQ(result.status, Status::kOk)
+        << kRfoSystemNames[k] << ": " << DescribeRun(result);
+    EXPECT_LE(std::abs(result.energy - exact), 1e-10) << kRfoSystemNames[k];
+    EXPECT_LE(result.trajectory.back().constraintResidual, 1e-8) << kRfoSystemNames[k];
+    EXPECT_LE(std::abs(PairDistance(result.coordinates, 0, 1) - 2.5), 1e-8) << kRfoSystemNames[k];
+    EXPECT_LE(std::abs(PairDistance(result.coordinates, 0, 2) - kRe), 1e-6) << kRfoSystemNames[k];
+    EXPECT_LE(std::abs(PairDistance(result.coordinates, 1, 2) - kRe), 1e-6) << kRfoSystemNames[k];
+    // The reported multiplier is (A A^T)^-1 A g: one equation with row norm
+    // squared 2 (a unit vector on each of the two atoms).
+    SurfacePoint finalPoint;
+    std::string message;
+    ASSERT_EQ(surface.Evaluate(result.coordinates, Request::kEnergy | Request::kGradient,
+                               finalPoint, message),
+              Status::kOk);
+    const double r = PairDistance(result.coordinates, 0, 1);
+    double projection = 0.0;
+    for (std::size_t d = 0; d < 3; ++d) {
+      const double unit = (result.coordinates[d] - result.coordinates[3 + d]) / r;
+      projection += unit * (finalPoint.gradient[d] - finalPoint.gradient[3 + d]);
+    }
+    const double lambda = 0.5 * projection;
+    ASSERT_EQ(result.constraintForces.size(), 1U) << kRfoSystemNames[k];
+    EXPECT_NEAR(result.constraintForces[0], lambda, 1e-6) << kRfoSystemNames[k];
+    for (const auto& [key, value] : ConstraintRow("k1", kRfoSystemNames[k], result,
+                                                  result.energy - exact)) {
+      RecordProperty(key, value);
+    }
+  }
+}
+
+TEST(Optimizer, HoldsAConstrainedAngleInEverySystem) {
+  // K2: Morse triatomic with the angle 1-0-2 held at 80 degrees. The exact
+  // energy is a one-dimensional minimum in the equal bond length r:
+  // 2 V(r) + V(2 r sin 40 degrees).
+  constexpr double kD = 0.1;
+  constexpr double kA = 1.0;
+  constexpr double kRe = 2.0;
+  const double theta = 80.0 * std::numbers::pi / 180.0;
+  const testing::MorseTriatomicSurface morse(kD, kA, kRe);
+  const std::vector<double> start = MorseConstrainedStart();
+  const std::vector<int> atoms = {1, 1, 1};
+  const double exact = GoldenSectionMinimum(
+      [&](double r) {
+        return 2.0 * MorseEnergy(r, kD, kA, kRe) +
+               MorseEnergy(2.0 * r * std::sin(0.5 * theta), kD, kA, kRe);
+      },
+      1.5, 2.5);
+  for (std::size_t k = 0; k < 3; ++k) {
+    ModelAdapter surface(morse, 9);
+    OptimizerOptions options;
+    options.coordinates = kRfoSystems[k];
+    options.profile = Profile::kVeryTight;
+    options.constraints = {AngleConstraint(1, 0, 2, theta)};
+    const OptimizationResult result = Optimize(surface, start, atoms, options);
+    ASSERT_EQ(result.status, Status::kOk)
+        << kRfoSystemNames[k] << ": " << DescribeRun(result);
+    EXPECT_LE(std::abs(result.energy - exact), 1e-10) << kRfoSystemNames[k];
+    EXPECT_LE(result.trajectory.back().constraintResidual, 1e-8) << kRfoSystemNames[k];
+    EXPECT_LE(std::abs(ValenceAngle(result.coordinates, 1, 0, 2) - theta), 1e-8)
+        << kRfoSystemNames[k];
+    ASSERT_EQ(result.constraintForces.size(), 1U) << kRfoSystemNames[k];
+    for (const auto& [key, value] : ConstraintRow("k2", kRfoSystemNames[k], result,
+                                                  result.energy - exact)) {
+      RecordProperty(key, value);
+    }
+  }
+}
+
+TEST(Optimizer, HoldsAConstrainedDihedralInEverySystem) {
+  // K3: the four-atom chain with the dihedral 0-1-2-3 held at 180 degrees; the
+  // torsion's minimum is at 110 degrees, so the exact energy is
+  // k (1 - cos 70 degrees) with every bond and angle at equilibrium.
+  testing::ValenceForceField chain = testing::ChainForceField();
+  const std::vector<double> start = testing::ChainStart();
+  const std::vector<int> atoms = {1, 8, 8, 1};
+  const double exact = 0.01 * (1.0 - std::cos(70.0 * std::numbers::pi / 180.0));
+  for (std::size_t k = 0; k < 3; ++k) {
+    OptimizerOptions options;
+    options.coordinates = kRfoSystems[k];
+    options.profile = Profile::kVeryTight;
+    options.constraints = {DihedralConstraint(0, 1, 2, 3, std::numbers::pi)};
+    const OptimizationResult result = Optimize(chain, start, atoms, options);
+    ASSERT_EQ(result.status, Status::kOk)
+        << kRfoSystemNames[k] << ": " << DescribeRun(result);
+    EXPECT_LE(std::abs(result.energy - exact), 1e-10) << kRfoSystemNames[k];
+    EXPECT_LE(result.trajectory.back().constraintResidual, 1e-8) << kRfoSystemNames[k];
+    const double phi = TorsionAngle(result.coordinates, 0, 1, 2, 3);
+    EXPECT_LE(std::abs(std::abs(phi) - std::numbers::pi), 1e-8) << kRfoSystemNames[k];
+    ASSERT_EQ(result.constraintForces.size(), 1U) << kRfoSystemNames[k];
+    for (const auto& [key, value] : ConstraintRow("k3", kRfoSystemNames[k], result,
+                                                  result.energy - exact)) {
+      RecordProperty(key, value);
+    }
+  }
+}
+
+TEST(Optimizer, HoldsAConstrainedWaterAngleInEverySystem) {
+  // K4: the coupled water force field with the angle held at 95 degrees; the
+  // symmetric stretch relaxes to r* = r0 - k_r_theta (theta - theta0) / k_r
+  // and the energy has a closed form.
+  testing::ValenceForceField water = testing::WaterForceField();
+  const std::vector<double> start = testing::WaterStart();
+  const std::vector<int> atoms = {8, 1, 1};
+  const double theta0 = 104.5 * std::numbers::pi / 180.0;
+  const double theta = 95.0 * std::numbers::pi / 180.0;
+  const double rstar = 1.81 - 0.05 * (theta - theta0) / 0.5;
+  const double exact =
+      2.0 * (0.5 * 0.5 * (rstar - 1.81) * (rstar - 1.81) +
+             0.05 * (rstar - 1.81) * (theta - theta0)) +
+      0.5 * 0.16 * (theta - theta0) * (theta - theta0);
+  for (std::size_t k = 0; k < 3; ++k) {
+    OptimizerOptions options;
+    options.coordinates = kRfoSystems[k];
+    options.profile = Profile::kVeryTight;
+    options.constraints = {AngleConstraint(1, 0, 2, theta)};
+    const OptimizationResult result = Optimize(water, start, atoms, options);
+    ASSERT_EQ(result.status, Status::kOk)
+        << kRfoSystemNames[k] << ": " << DescribeRun(result);
+    EXPECT_LE(std::abs(result.energy - exact), 1e-10) << kRfoSystemNames[k];
+    EXPECT_LE(result.trajectory.back().constraintResidual, 1e-8) << kRfoSystemNames[k];
+    EXPECT_LE(std::abs(PairDistance(result.coordinates, 0, 1) - rstar), 1e-6)
+        << kRfoSystemNames[k];
+    EXPECT_LE(std::abs(PairDistance(result.coordinates, 0, 2) - rstar), 1e-6)
+        << kRfoSystemNames[k];
+    for (const auto& [key, value] : ConstraintRow("k4", kRfoSystemNames[k], result,
+                                                  result.energy - exact)) {
+      RecordProperty(key, value);
+    }
+  }
+}
+
+TEST(Optimizer, HoldsAFrozenWaterOxygenInEverySystem) {
+  // K5: the coupled water force field with O frozen: the energy reaches the
+  // unconstrained minimum (0) and O stays bit-for-bit at its start.
+  testing::ValenceForceField water = testing::WaterForceField();
+  const std::vector<double> start = testing::WaterStart();
+  const std::vector<int> atoms = {8, 1, 1};
+  for (std::size_t k = 0; k < 3; ++k) {
+    OptimizerOptions options;
+    options.coordinates = kRfoSystems[k];
+    options.profile = Profile::kVeryTight;
+    options.constraints = {FrozenConstraint(0)};
+    const OptimizationResult result = Optimize(water, start, atoms, options);
+    ASSERT_EQ(result.status, Status::kOk)
+        << kRfoSystemNames[k] << ": " << DescribeRun(result);
+    EXPECT_LE(std::abs(result.energy), 1e-10) << kRfoSystemNames[k];
+    for (std::size_t d = 0; d < 3; ++d) {
+      EXPECT_EQ(std::bit_cast<std::uint64_t>(result.coordinates[d]),
+                std::bit_cast<std::uint64_t>(start[d]))
+          << kRfoSystemNames[k];
+    }
+    EXPECT_EQ(result.constraintForces.size(), 3U) << kRfoSystemNames[k];
+    for (const auto& [key, value] : ConstraintRow("k5", kRfoSystemNames[k], result,
+                                                  result.energy)) {
+      RecordProperty(key, value);
+    }
+  }
+}
+
+TEST(Optimizer, HoldsTwoFrozenParaHydrogensInEverySystem) {
+  // K5b: the benzene force field with two para hydrogens (atoms 6 and 9)
+  // frozen at the distorted start: the frozen atoms stay bit-for-bit and the
+  // energy matches the independent constrained minimum.
+  testing::ValenceForceField benzene = testing::BenzeneForceField();
+  const std::vector<double> start = testing::BenzeneStart();
+  const std::vector<int>& atoms = benzene.AtomicNumbers();
+  constexpr double kReferenceEnergy = -2.039421718317;
+  for (std::size_t k = 0; k < 3; ++k) {
+    OptimizerOptions options;
+    options.coordinates = kRfoSystems[k];
+    options.profile = Profile::kVeryTight;
+    options.maxIterations = 400;
+    options.constraints = {FrozenConstraint(6), FrozenConstraint(9)};
+    const OptimizationResult result = Optimize(benzene, start, atoms, options);
+    ASSERT_EQ(result.status, Status::kOk)
+        << kRfoSystemNames[k] << ": " << DescribeRun(result);
+    for (const std::size_t atom : {std::size_t{6}, std::size_t{9}}) {
+      for (std::size_t d = 0; d < 3; ++d) {
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(result.coordinates[3 * atom + d]),
+                  std::bit_cast<std::uint64_t>(start[3 * atom + d]))
+            << kRfoSystemNames[k];
+      }
+    }
+    EXPECT_LE(std::abs(result.energy - kReferenceEnergy), 1e-9) << kRfoSystemNames[k];
+    EXPECT_EQ(result.constraintForces.size(), 6U) << kRfoSystemNames[k];
+    for (const auto& [key, value] : ConstraintRow("k5b", kRfoSystemNames[k], result,
+                                                  result.energy - kReferenceEnergy)) {
+      RecordProperty(key, value);
+    }
+  }
+}
+
+TEST(Optimizer, PenaltiesAndIgnoredConstraintsMissTheConstraintBar) {
+  // K6 controls: the constraint ignored, and a penalty k (r - 2.5)^2 instead
+  // of the constraint, both leave the bond residual far above the 1e-8 bar.
+  const testing::MorseTriatomicSurface morse(0.1, 1.0, 2.0);
+  const std::vector<double> start = MorseConstrainedStart();
+  const std::vector<int> atoms = {1, 1, 1};
+  {
+    ModelAdapter surface(morse, 9);
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kTric;
+    options.profile = Profile::kVeryTight;
+    const OptimizationResult result = Optimize(surface, start, atoms, options);
+    ASSERT_EQ(result.status, Status::kOk) << DescribeRun(result);
+    const double residual = std::abs(PairDistance(result.coordinates, 0, 1) - 2.5);
+    EXPECT_GT(residual, 1e-8);
+    RecordProperty("k6_ignored_residual", std::to_string(residual));
+  }
+  for (const double penalty : {1.0, 100.0}) {
+    ModelAdapter adapter(morse, 9);
+    PenaltySurface surface(adapter, 2.5, penalty);
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kTric;
+    options.profile = Profile::kVeryTight;
+    const OptimizationResult result = Optimize(surface, start, atoms, options);
+    ASSERT_EQ(result.status, Status::kOk) << DescribeRun(result);
+    const double residual = std::abs(PairDistance(result.coordinates, 0, 1) - 2.5);
+    EXPECT_GT(residual, 1e-8);
+    RecordProperty("k6_penalty_" + std::to_string(static_cast<int>(penalty)) + "_residual",
+                   std::to_string(residual));
+  }
+}
+
+TEST(Optimizer, RefusesAnInfeasibleConstraintSetAndAFeasibleCollinearOneConverges) {
+  // K7a: three distances (2, 2, 5) violate the triangle inequality: the run
+  // ends kConstraintInfeasible with the residual well above 1e-6. The
+  // collinear but feasible set (2, 2, 4) still converges.
+  const testing::MorseTriatomicSurface morse(0.1, 1.0, 2.0);
+  const std::vector<double> start = MorseConstrainedStart();
+  const std::vector<int> atoms = {1, 1, 1};
+  for (std::size_t k = 0; k < 3; ++k) {
+    ModelAdapter surface(morse, 9);
+    OptimizerOptions options;
+    options.coordinates = kRfoSystems[k];
+    options.profile = Profile::kVeryTight;
+    options.maxIterations = 100;
+    options.constraints = {DistanceConstraint(0, 1, 2.0), DistanceConstraint(0, 2, 2.0),
+                           DistanceConstraint(1, 2, 5.0)};
+    const OptimizationResult result = Optimize(surface, start, atoms, options);
+    EXPECT_EQ(result.status, Status::kInvalidArgument) << kRfoSystemNames[k];
+    EXPECT_EQ(result.reason, Reason::kConstraintInfeasible)
+        << kRfoSystemNames[k] << ": " << result.message;
+    ASSERT_FALSE(result.trajectory.empty()) << kRfoSystemNames[k];
+    EXPECT_GT(result.trajectory.back().constraintResidual, 1e-3) << kRfoSystemNames[k];
+    for (const auto& [key, value] : ConstraintRow("k7a", kRfoSystemNames[k], result, 0.0)) {
+      RecordProperty(key, value);
+    }
+  }
+  {
+    ModelAdapter surface(morse, 9);
+    OptimizerOptions options;
+    options.coordinates = Coordinates::kTric;
+    options.profile = Profile::kVeryTight;
+    options.maxIterations = 100;
+    options.constraints = {DistanceConstraint(0, 1, 2.0), DistanceConstraint(0, 2, 2.0),
+                           DistanceConstraint(1, 2, 4.0)};
+    const OptimizationResult result = Optimize(surface, start, atoms, options);
+    ASSERT_EQ(result.status, Status::kOk) << DescribeRun(result);
+    EXPECT_LE(result.trajectory.back().constraintResidual, 1e-8);
+    RecordProperty("k7a_feasible_steps", std::to_string(result.trajectory.size() - 1));
+  }
+}
+
+TEST(Optimizer, RefusesADependentConstraintSetAtStepZero) {
+  // K7b: two frozen atoms and the distance between them is a linearly
+  // dependent set (the distance row is a combination of the frozen Cartesian
+  // rows) and is refused kConstraintDependent before stepping; an all-frozen
+  // geometric constraint is subsumed by the same dependency test.
+  const testing::MorseTriatomicSurface morse(0.1, 1.0, 2.0);
+  const std::vector<double> start = MorseConstrainedStart();
+  const std::vector<int> atoms = {1, 1, 1};
+  for (std::size_t k = 0; k < 3; ++k) {
+    ModelAdapter surface(morse, 9);
+    OptimizerOptions options;
+    options.coordinates = kRfoSystems[k];
+    options.profile = Profile::kVeryTight;
+    options.constraints = {FrozenConstraint(0), FrozenConstraint(1),
+                           DistanceConstraint(0, 1, PairDistance(start, 0, 1))};
+    const OptimizationResult result = Optimize(surface, start, atoms, options);
+    EXPECT_EQ(result.status, Status::kInvalidArgument) << kRfoSystemNames[k];
+    EXPECT_EQ(result.reason, Reason::kConstraintDependent) << kRfoSystemNames[k];
+    EXPECT_LE(result.trajectory.size(), 1U) << kRfoSystemNames[k];
+    EXPECT_NE(result.message.find("dependent"), std::string::npos) << kRfoSystemNames[k];
+  }
+}
+
+TEST(Optimizer, RefusesAConstrainedDihedralAtALinearAngle) {
+  // A dihedral constraint whose bond angle is linear is undefined and is
+  // refused at entry with kConstraintDegenerate.
+  testing::ValenceForceField chain = testing::ChainForceField();
+  const std::vector<int> atoms = {1, 8, 8, 1};
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kTric;
+  options.constraints = {DihedralConstraint(0, 1, 2, 3, std::numbers::pi)};
+  const std::vector<double> linear = {0.0, 0.0, 0.0, 1.5, 0.0, 0.0,
+                                      3.0, 0.0, 0.0, 4.5, 0.0, 0.0};
+  const OptimizationResult result = Optimize(chain, linear, atoms, options);
+  EXPECT_EQ(result.status, Status::kInvalidArgument);
+  EXPECT_EQ(result.reason, Reason::kConstraintDegenerate);
+  EXPECT_FALSE(result.message.empty());
+  EXPECT_TRUE(result.trajectory.empty());
+}
+
+TEST(Optimizer, AddsAMissingConstraintPrimitiveToTheCoordinateSet) {
+  // A constraint on a coordinate the set does not hold (the H-H distance in
+  // water, not a bond) appends its primitive and is held like any other.
+  testing::ValenceForceField water = testing::WaterForceField();
+  const std::vector<double> start = testing::WaterStart();
+  const std::vector<int> atoms = {8, 1, 1};
+  for (std::size_t k = 0; k < 3; ++k) {
+    OptimizerOptions options;
+    options.coordinates = kRfoSystems[k];
+    options.profile = Profile::kVeryTight;
+    options.constraints = {DistanceConstraint(1, 2, 3.0)};
+    const OptimizationResult result = Optimize(water, start, atoms, options);
+    ASSERT_EQ(result.status, Status::kOk)
+        << kRfoSystemNames[k] << ": " << DescribeRun(result);
+    EXPECT_LE(std::abs(PairDistance(result.coordinates, 1, 2) - 3.0), 1e-8)
+        << kRfoSystemNames[k];
+  }
 }
 
 #if defined(PROCRUSTICS_LONG_TESTS)

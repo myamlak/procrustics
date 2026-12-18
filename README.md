@@ -25,7 +25,8 @@ caller's atom order is never permuted.
   system is `Coordinates::kTric` (default), `kRedundantInternal` or
   `kCartesian`, and `kCartesianLbfgs` selects the Cartesian L-BFGS path.
 - **Geometry optimisation** — restricted-step rational function optimisation
-  (RFO) with BFGS updates and trust-radius control; Cartesian L-BFGS
+  (RFO) with BFGS updates and trust-radius control; frozen atoms and distance,
+  angle and dihedral constraints on the RFO paths; Cartesian L-BFGS
   (`kCartesianLbfgs`, the two-loop recursion with an Armijo line search, the
   Liu–Nocedal scaling and an optional Lindh preconditioner) with frozen atoms
   masked from the step; minima and first-order transition-state searches (the

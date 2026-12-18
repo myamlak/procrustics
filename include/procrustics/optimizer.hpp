@@ -163,7 +163,7 @@ enum class Reason : std::uint16_t {
   kSymmetryInconsistent = 10, ///< The caller's operations and the geometry disagree.
   kNonInvariantInternals = 11, ///< Internal coordinates were asked for on a non-invariant surface.
   kTransitionStateUnsupported = 12, ///< Not emitted by v1, which serves transition states.
-  kConstraintsUnsupported = 13, ///< Constraints were passed to a path that masks instead.
+  kConstraintsUnsupported = 13, ///< Constraints were passed to a path that does not serve them.
   kInvalidInput = 14, ///< Sizes, atoms or options are inconsistent.
   kInvalidStart = 15, ///< The start point cannot support the search (no curvature to follow).
   kEigenFailure = 16, ///< A step's eigen-decomposition did not converge on finite inputs.
@@ -257,7 +257,11 @@ struct OptimizationResult {
   std::vector<double> coordinates; ///< The final coordinates, in the caller's atom order.
   double energy = 0.0; ///< Energy at the final point, Hartree.
   std::vector<double> gradient; ///< The gradient at the final point, where the surface gave one.
-  std::vector<double> constraintForces; ///< The Lagrange multiplier of each constraint; empty without.
+  /// The Lagrange multiplier of each scalar constraint equation,
+  /// lambda = (A A^T)^-1 A g: three per frozen atom (x, y, z) and one per
+  /// distance, angle or dihedral, in the order of the constraints and their
+  /// atoms. Empty without constraints.
+  std::vector<double> constraintForces;
   std::vector<StepRecord> trajectory; ///< Every step, accepted and rejected, in order.
   DirectionalTest directional; ///< Filled on the failure path only.
   Notes notes; ///< The non-fatal event counters.
@@ -293,9 +297,10 @@ struct OptimizerOptions {
   /// empty atomic-number list (a surface with no elements), the unit model
   /// Hessian is used.
   std::vector<std::array<std::uint32_t, 2>> bonds;
-  /// The constraints. This release serves frozen atoms on the L-BFGS path
-  /// only, by masking the gradient and the step; any constraint on the RFO
-  /// paths, and any geometric constraint on any path, is refused with
+  /// The constraints, served on the RFO paths: frozen atoms, distances,
+  /// angles and dihedrals. The L-BFGS path serves frozen atoms only, by
+  /// masking the gradient and the step; a geometric constraint there, and any
+  /// constraint on a transition-state search, is refused with
   /// Reason::kConstraintsUnsupported.
   std::vector<Constraint> constraints;
   /// The preconditioner of the L-BFGS path; unused elsewhere.
@@ -308,6 +313,9 @@ struct OptimizerOptions {
   double maxTrustRadius = 1.0;
   /// The smallest trust radius the rules may shrink to.
   double minTrustRadius = 1e-3;
+  /// The largest constraint residual, Bohr or radian, a converged run
+  /// accepts; RFO paths only.
+  double constraintTolerance = 1e-8;
   /// The relative energy-noise floor: below energyNoise * max(1, |E|) of
   /// predicted change, the ratio test is skipped (a gradient-only step).
   double energyNoise = 1e-12;
@@ -330,6 +338,20 @@ struct OptimizerOptions {
 /// the reason the step failed. Three consecutive such rejections with the
 /// radius at its floor end the run in that reason; a rejection of a step
 /// inside the radius restarts the count.
+///
+/// Constraints are served on the RFO minima. A constraint whose coordinate
+/// the set lacks is appended to it, the step is taken in the subspace that
+/// moves no constraint to first order after a capped correction step towards
+/// the constraint manifold, frozen atoms are snapped to their start positions,
+/// and convergence requires the gradient projected off the constraint Jacobian
+/// rows and the rigid-body modes to meet the profile together with the largest
+/// constraint residual within constraintTolerance. A dependent constraint set
+/// is refused at entry with Reason::kConstraintDependent, including a
+/// geometric constraint whose atoms are all frozen (its row is a combination
+/// of the frozen Cartesian rows); a dihedral constraint at a linear angle is
+/// refused with Reason::kConstraintDegenerate. A singular Gram matrix during
+/// the run above a 1e-6 residual, or a residual that stalls, is reported as
+/// Reason::kConstraintInfeasible.
 ///
 /// \param surface What answers energies and gradients. It is evaluated at the
 /// start and once per trial step; a trial whose computation did not converge
