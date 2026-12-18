@@ -2572,6 +2572,25 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
             trial[3 * atom + d] = start[3 * atom + d];
           }
         }
+        // A dihedral primitive's derivative is singular at a linear bond
+        // angle; the trial may not carry a constrained dihedral there.
+        for (std::size_t k = 0; k < equationPrimitive.size(); ++k) {
+          if (!equationDihedral[k]) {
+            continue;
+          }
+          const auto& atoms = internals.Primitives()[equationPrimitive[k]].atoms;
+          const double first = AngleAt(trial, atoms[0], atoms[1], atoms[2]);
+          const double second = AngleAt(trial, atoms[1], atoms[2], atoms[3]);
+          if (first > linearAngleBar || second > linearAngleBar) {
+            result.reason = Reason::kConstraintDegenerate;
+            result.status = StatusOf(result.reason);
+            result.message = "a dihedral constraint reached a linear angle";
+            result.coordinates = coordinates;
+            result.energy = energy;
+            result.gradient = gradient;
+            return result;
+          }
+        }
       }
       for (std::size_t i = 0; i < dimension; ++i) {
         cartesianStep[i] = trial[i] - coordinates[i];

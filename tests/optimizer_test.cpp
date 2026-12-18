@@ -2222,6 +2222,40 @@ TEST(Optimizer, RefusesAConstrainedDihedralAtALinearAngle) {
   EXPECT_TRUE(result.trajectory.empty());
 }
 
+TEST(Optimizer, RefusesATrialThatCarriesAConstrainedDihedralToALinearAngle) {
+  // A dihedral primitive's derivative is singular at a linear bond angle. A
+  // start just below the 175-degree bar is served; a trial that drives the
+  // constrained dihedral's bond angle past the bar ends the run in
+  // kConstraintDegenerate instead of feeding a singular row to the metric.
+  const double bent = 170.0 * std::numbers::pi / 180.0;
+  const double length = 1.8;
+  const std::array<double, 3> atom1{0.0, 0.0, 0.0};
+  const std::array<double, 3> atom2{length, 0.0, 0.0};
+  const std::array<double, 3> atom0{-length * std::cos(bent), length * std::sin(bent), 0.0};
+  const std::array<double, 3> atom3{length - length * std::cos(bent),
+                                    length * std::sin(bent), 0.0};
+  std::vector<double> start = {atom0[0], atom0[1], atom0[2], atom1[0], atom1[1], atom1[2],
+                               atom2[0], atom2[1], atom2[2], atom3[0], atom3[1], atom3[2]};
+  std::vector<testing::ValenceTerm> terms = {
+      {testing::ValenceTerm::Kind::kBond, {0, 1}, {0.5, length}},
+      {testing::ValenceTerm::Kind::kBond, {1, 2}, {0.5, length}},
+      {testing::ValenceTerm::Kind::kBond, {2, 3}, {0.5, length}},
+      {testing::ValenceTerm::Kind::kAngle, {0, 1, 2}, {2.0, std::numbers::pi}},
+      {testing::ValenceTerm::Kind::kAngle, {1, 2, 3}, {2.0, std::numbers::pi}},
+  };
+  testing::ValenceForceField surface({1, 1, 1, 1}, std::move(terms));
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kTric;
+  options.bonds = {{0, 1}, {1, 2}, {2, 3}};
+  options.profile = Profile::kVeryTight;
+  options.constraints = {DihedralConstraint(0, 1, 2, 3, TorsionAngle(start, 0, 1, 2, 3))};
+  const std::vector<int> atoms = {1, 1, 1, 1};
+  const OptimizationResult result = Optimize(surface, start, atoms, options);
+  EXPECT_EQ(result.status, Status::kInvalidArgument);
+  EXPECT_EQ(result.reason, Reason::kConstraintDegenerate);
+  EXPECT_NE(result.message.find("linear"), std::string::npos);
+}
+
 TEST(Optimizer, AddsAMissingConstraintPrimitiveToTheCoordinateSet) {
   // A constraint on a coordinate the set does not hold (the H-H distance in
   // water, not a bond) appends its primitive and is held like any other.

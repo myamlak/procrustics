@@ -349,9 +349,10 @@ struct OptimizerOptions {
 /// is refused at entry with Reason::kConstraintDependent, including a
 /// geometric constraint whose atoms are all frozen (its row is a combination
 /// of the frozen Cartesian rows); a dihedral constraint at a linear angle is
-/// refused with Reason::kConstraintDegenerate. A singular Gram matrix during
-/// the run above a 1e-6 residual, or a residual that stalls, is reported as
-/// Reason::kConstraintInfeasible.
+/// refused with Reason::kConstraintDegenerate at entry, and a trial geometry
+/// that would carry it there ends the run in the same reason. A singular Gram
+/// matrix during the run above a 1e-6 residual, or a residual that stalls, is
+/// reported as Reason::kConstraintInfeasible.
 ///
 /// \param surface What answers energies and gradients. It is evaluated at the
 /// start and once per trial step; a trial whose computation did not converge
