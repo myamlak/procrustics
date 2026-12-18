@@ -317,13 +317,23 @@ TEST(Coordinates, DelocalisedBasisIsOrthonormalAndSpansTheMetric) {
         g[i * primitiveCount + j] = sum;
       }
     }
-    // g * ginv * g versus g, at the largest-entry scale.
+    // The action of G^- on the unit vectors gives its columns without
+    // forming the matrix; g * ginv * g versus g at the largest-entry scale.
+    std::vector<double> ginv(primitiveCount * primitiveCount, 0.0);
+    for (std::size_t j = 0; j < primitiveCount; ++j) {
+      std::vector<double> unit(primitiveCount, 0.0);
+      unit[j] = 1.0;
+      const std::vector<double> column = coordinates.ApplyGeneralisedInverse(metric, unit);
+      for (std::size_t i = 0; i < primitiveCount; ++i) {
+        ginv[i * primitiveCount + j] = column[i];
+      }
+    }
     std::vector<double> left(primitiveCount * primitiveCount, 0.0);
     for (std::size_t i = 0; i < primitiveCount; ++i) {
       for (std::size_t j = 0; j < primitiveCount; ++j) {
         double sum = 0.0;
         for (std::size_t k = 0; k < primitiveCount; ++k) {
-          sum += g[i * primitiveCount + k] * metric.generalisedInverse[k * primitiveCount + j];
+          sum += g[i * primitiveCount + k] * ginv[k * primitiveCount + j];
         }
         left[i * primitiveCount + j] = sum;
       }

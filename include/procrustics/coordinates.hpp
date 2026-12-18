@@ -112,8 +112,14 @@ struct CoordinateOptions {
 /// What one back-transformation did.
 /// \ingroup procrustics-coordinates
 struct BackTransformReport {
-  /// Iterations taken.
+  /// Fresh metric evaluations made during the iteration (the refactor checks
+  /// and the accepting check).
   std::size_t iterations = 0;
+  /// Frozen-metric moves taken between the fresh evaluations.
+  std::size_t innerIterations = 0;
+  /// Fresh metric evaluations that did not accept the point: the rebuilds
+  /// that continued the iteration.
+  std::size_t refactors = 0;
   /// The projected residual ||B B^T G^- (q_target - q(x))||, the quantity the
   /// iteration drives below its tolerance. The raw residual is generally
   /// non-zero in a redundant set and is recorded only.
@@ -125,23 +131,69 @@ struct BackTransformReport {
   bool fellBackToFirstOrder = false;
 };
 
+/// Which algebra computes a metric.
+/// \ingroup procrustics-coordinates
+enum class MetricRoute : std::uint8_t {
+  /// Chosen by the primitive count: C when nPrim > 3N, G otherwise.
+  kAuto = 0,
+  /// The direct G = B B^T route (the smaller matrix when nPrim <= 3N).
+  kG = 1,
+  /// The C = B^T B route (the smaller matrix when nPrim > 3N): the active
+  /// eigenvalues and eigenvectors are C's, the delocalised basis is
+  /// reconstructed as B V Lambda^-1/2 and re-orthonormalised by CholeskyQR.
+  kC = 2,
+};
+
 /// The metric quantities of one geometry.
 ///
-/// Matrices are flat and row-major: wilsonB is nPrim x 3N, generalisedInverse
-/// is nPrim x nPrim, and delocalised is nPrim x activeCount (each column an
-/// eigenvector of G = B B^T with a non-zero eigenvalue).
+/// Matrices are flat and row-major: wilsonB is nPrim x 3N, cartesianBasis is
+/// 3N x activeCount (V: the active eigenvectors of C = B^T B),
+/// eigenvalues holds the active Lambda and delocalised is nPrim x activeCount
+/// (U: an orthonormal basis of the range of B, Baker 1996's delocalised
+/// basis). The generalised inverse is never stored; its action is
+/// ApplyGeneralisedInverse's.
 /// \ingroup procrustics-coordinates
 struct InternalMetric {
   /// The Wilson B matrix, nPrim x 3N, row-major.
   std::vector<double> wilsonB;
-  /// The generalised inverse of G = B B^T, nPrim x nPrim, row-major.
-  std::vector<double> generalisedInverse;
-  /// The delocalised basis U (Baker 1996), nPrim x activeCount, row-major.
+  /// The active eigenvectors V of C = B^T B, 3N x activeCount, row-major;
+  /// column k belongs to eigenvalues[k] and the columns are orthonormal.
+  std::vector<double> cartesianBasis;
+  /// The active eigenvalues Lambda of C = B^T B (equivalently of G = B B^T),
+  /// ascending, all above the 1e-8 relative cut.
+  std::vector<double> eigenvalues;
+  /// The delocalised basis U (Baker 1996), nPrim x activeCount, row-major,
+  /// orthonormal to roundoff.
   std::vector<double> delocalised;
   /// The number of columns of delocalised: the rank of G under its relative
   /// eigenvalue cut.
   std::size_t activeCount = 0;
+  /// The route that produced the metric: kG or kC.
+  MetricRoute route = MetricRoute::kAuto;
+  /// True when an eigenvalue sits within (1 +/- 1e-6) of the cut: the rank
+  /// is not determined there.
+  bool nearCut = false;
 };
+
+/// Computes the metric quantities of a Wilson B matrix.
+///
+/// The route is the one Metric uses: kAuto picks kC when nPrim > 3N and kG
+/// otherwise. On the kC route the delocalised basis is reconstructed from the
+/// C eigenvectors and re-orthonormalised by CholeskyQR; on kG it is
+/// orthonormal already. The generalised inverse is not formed.
+///
+/// \param wilsonB The Wilson B matrix, nPrim x cartesianCount, row-major.
+/// \param cartesianCount 3N, the number of columns of B.
+/// \param metric Receives the metric quantities on success.
+/// \param message Receives an explanation on a non-ok status.
+/// \param route Which algebra to use.
+/// \returns Status::kOk; Status::kNotConverged when the eigen-decomposition
+/// does not converge; Status::kInvalidArgument for a zero Cartesian
+/// dimension, a size that is not a multiple of it, or a non-finite matrix.
+/// \ingroup procrustics-coordinates
+Status ComputeMetric(std::span<const double> wilsonB, std::size_t cartesianCount,
+                     InternalMetric& metric, std::string& message,
+                     MetricRoute route = MetricRoute::kAuto);
 
 /// Redundant primitive internal coordinates for one connectivity.
 ///
@@ -194,9 +246,16 @@ class InternalCoordinates {
   /// throughout the step that uses it. Because the reference moves with every
   /// accepted geometry, the chart changes from step to step: a curvature pair
   /// is formed in the chart of the step that produced it, and the updated
-  /// Hessian carries over to the next chart by that approximation.
+  /// Hessian carries over to the next chart by that approximation. Each call
+  /// bumps ReferenceGeneration.
   /// \param coordinates 3N Cartesian coordinates in Bohr.
   void RefreshReferences(std::span<const double> coordinates);
+
+  /// A counter that changes whenever the rotation references change: bumped
+  /// by RefreshReferences and by Create. A cached metric is valid only while
+  /// the generation matches.
+  /// \returns The current generation.
+  std::uint64_t ReferenceGeneration() const noexcept;
 
   /// The fragment atoms of a rigid-body primitive (translation or rotation),
   /// in caller order; empty for every other kind.
@@ -260,29 +319,51 @@ class InternalCoordinates {
   /// A non-finite geometry is refused rather than propagated into the
   /// eigen-decomposition, and a finite geometry whose metric defeats the
   /// eigensolver's iteration budget is a numerical breakdown reported as
-  /// such.
+  /// such. The route is chosen by the primitive count unless one is given.
   /// \param coordinates 3N Cartesian coordinates in Bohr.
-  /// \param metric Receives B, G^- and the delocalised basis on success.
+  /// \param metric Receives the Wilson B matrix and the metric quantities on
+  /// success.
   /// \param message Receives an explanation on a non-ok status.
+  /// \param route Which algebra to use; kAuto picks C when nPrim > 3N.
   /// \returns Status::kOk; Status::kInvalidArgument when a coordinate is not
   /// finite; Status::kNotConverged when the metric's eigen-decomposition does
   /// not converge.
   Status Metric(std::span<const double> coordinates, InternalMetric& metric,
-                std::string& message) const;
+                std::string& message, MetricRoute route = MetricRoute::kAuto) const;
 
-  /// The internal gradient g_q = G^- B g_x.
+  /// The internal gradient g_q = G^- B g_x = B (C^+ g_x), in factored form.
   /// \param metric The metric at the same geometry.
   /// \param cartesianGradient The Cartesian gradient, 3N values.
   /// \returns The internal gradient, nPrim values (in primitive space).
   std::vector<double> ToInternalGradient(const InternalMetric& metric,
                                          std::span<const double> cartesianGradient) const;
 
-  /// Transforms an internal step into Cartesian coordinates, iterating
-  /// x_{k+1} = x_k + B^T G^- (q_target - q(x_k)) until the projected residual
-  /// is below 1e-10 or the fallback rule fires.
+  /// The internal gradient in the delocalised basis, g_d = U^T g_q =
+  /// Lambda^-1/2 V^T g_x.
+  /// \param metric The metric at the same geometry.
+  /// \param cartesianGradient The Cartesian gradient, 3N values.
+  /// \returns The delocalised gradient, activeCount values.
+  std::vector<double> ToDelocalisedGradient(const InternalMetric& metric,
+                                            std::span<const double> cartesianGradient) const;
+
+  /// The action of the generalised inverse on a primitive-space vector:
+  /// G^- v = B C^+ C^+ B^T v, in factored form. The entries scale with the
+  /// inverse eigenvalues; for a unit vector e_j the result is column j of G^-.
+  /// \param metric The metric at the same geometry.
+  /// \param vector The primitive-space vector, nPrim values.
+  /// \returns G^- vector, nPrim values.
+  std::vector<double> ApplyGeneralisedInverse(const InternalMetric& metric,
+                                              std::span<const double> vector) const;
+
+  /// Transforms an internal step into Cartesian coordinates: the fixed-point
+  /// iteration x_{k+1} = x_k + C^+ B^T (q_target - q(x_k)), started from the
+  /// metric at the start geometry and refactored when the frozen projected
+  /// residual stalls, falls below the tolerance, or has run three frozen
+  /// moves; every acceptance is decided by a fresh metric and the projected
+  /// residual drives below 1e-10 or the fallback rule fires.
   /// \param coordinates The geometry the step starts from, 3N values.
   /// \param internalStep The desired internal displacement, nPrim values.
-  /// \param report Receives the iteration count and both residuals.
+  /// \param report Receives the counters and both residuals.
   /// \param out Receives the new Cartesian coordinates on success.
   /// \param message Receives an explanation on a non-ok status.
   /// \returns Status::kOk; Status::kInvalidArgument for a non-finite input;
@@ -291,6 +372,23 @@ class InternalCoordinates {
   Status BackTransform(std::span<const double> coordinates,
                        std::span<const double> internalStep, BackTransformReport& report,
                        std::vector<double>& out, std::string& message) const;
+
+  /// The back-transformation given the metric at \p coordinates, returning
+  /// the metric of the returned point.
+  ///
+  /// \param coordinates The geometry the step starts from, 3N values.
+  /// \param internalStep The desired internal displacement, nPrim values.
+  /// \param startMetric The metric at \p coordinates.
+  /// \param report Receives the counters and both residuals.
+  /// \param out Receives the new Cartesian coordinates on success.
+  /// \param outMetric Receives the metric at \p out on success.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns As the five-argument overload.
+  Status BackTransform(std::span<const double> coordinates,
+                       std::span<const double> internalStep,
+                       const InternalMetric& startMetric, BackTransformReport& report,
+                       std::vector<double>& out, InternalMetric& outMetric,
+                       std::string& message) const;
 
  private:
   std::vector<int> atomicNumbers_;
@@ -301,6 +399,9 @@ class InternalCoordinates {
   /// Parallel to primitives_: the reference geometry of a rotation primitive
   /// (fragment atoms x 3, centred), empty otherwise.
   std::vector<std::vector<double>> rotationReferences_;
+  /// Bumped whenever the rotation references change (RefreshReferences and
+  /// Create).
+  std::uint64_t referenceGeneration_ = 0;
 };
 
 }  // namespace procrustics

@@ -917,7 +917,223 @@ Status AppendRequiredPrimitives(std::span<const RequiredPrimitive> required,
   return Status::kOk;
 }
 
+/// Lower Cholesky factor of a symmetric positive-definite matrix in place;
+/// false when it is not positive definite.
+bool CholeskyLower(std::vector<double>& matrix, std::size_t n) {
+  for (std::size_t j = 0; j < n; ++j) {
+    double diagonal = matrix[j * n + j];
+    for (std::size_t k = 0; k < j; ++k) {
+      diagonal -= matrix[j * n + k] * matrix[j * n + k];
+    }
+    if (!(diagonal > 0.0)) {
+      return false;
+    }
+    const double root = std::sqrt(diagonal);
+    matrix[j * n + j] = root;
+    for (std::size_t i = j + 1; i < n; ++i) {
+      double sum = matrix[i * n + j];
+      for (std::size_t k = 0; k < j; ++k) {
+        sum -= matrix[i * n + k] * matrix[j * n + k];
+      }
+      matrix[i * n + j] = sum / root;
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = i + 1; j < n; ++j) {
+      matrix[i * n + j] = 0.0;
+    }
+  }
+  return true;
+}
+
+/// Orthonormalises the columns of an n x a matrix (row-major) by CholeskyQR:
+/// S = U^T U = L L^T and U <- U L^{-T}. A second pass runs if the first
+/// leaves an orthogonality defect above 1e-10.
+void CholeskyQROrthonormalise(std::vector<double>& u, std::size_t n, std::size_t a) {
+  if (a == 0) {
+    return;
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    std::vector<double> s(a * a, 0.0);
+    for (std::size_t k = 0; k < a; ++k) {
+      for (std::size_t l = k; l < a; ++l) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+          sum += u[i * a + k] * u[i * a + l];
+        }
+        s[k * a + l] = sum;
+        s[l * a + k] = sum;
+      }
+    }
+    if (!CholeskyLower(s, a)) {
+      return;
+    }
+    // Solve L y = row for each row in place.
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t k = 0; k < a; ++k) {
+        double sum = u[i * a + k];
+        for (std::size_t j = 0; j < k; ++j) {
+          sum -= s[k * a + j] * u[i * a + j];
+        }
+        u[i * a + k] = sum / s[k * a + k];
+      }
+    }
+    double defect = 0.0;
+    for (std::size_t k = 0; k < a; ++k) {
+      for (std::size_t l = k; l < a; ++l) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+          sum += u[i * a + k] * u[i * a + l];
+        }
+        defect = std::max(defect, std::abs(sum - (k == l ? 1.0 : 0.0)));
+      }
+    }
+    if (defect <= 1e-10) {
+      break;
+    }
+  }
+}
+
 }  // namespace
+
+Status ComputeMetric(std::span<const double> wilsonB, std::size_t cartesianCount,
+                     InternalMetric& metric, std::string& message, MetricRoute route) {
+  metric = InternalMetric{};
+  if (cartesianCount == 0) {
+    message = "a metric needs a non-zero Cartesian dimension";
+    return Status::kInvalidArgument;
+  }
+  if (wilsonB.size() % cartesianCount != 0) {
+    message = "the Wilson B matrix size is not a multiple of the Cartesian dimension";
+    return Status::kInvalidArgument;
+  }
+  for (double value : wilsonB) {
+    if (!std::isfinite(value)) {
+      message = "the Wilson B matrix is not finite";
+      return Status::kInvalidArgument;
+    }
+  }
+  const std::size_t n = wilsonB.size() / cartesianCount;
+  const std::size_t m = cartesianCount;
+  metric.wilsonB.assign(wilsonB.begin(), wilsonB.end());
+  if (n == 0) {
+    metric.route = route == MetricRoute::kAuto ? MetricRoute::kG : route;
+    return Status::kOk;
+  }
+  const MetricRoute chosen =
+      route == MetricRoute::kAuto ? (n > m ? MetricRoute::kC : MetricRoute::kG) : route;
+  metric.route = chosen;
+  std::vector<double> eigenvalues;
+  std::vector<double> eigenvectors;
+  std::size_t active = 0;
+  if (chosen == MetricRoute::kG) {
+    std::vector<double> g(n * n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = i; j < n; ++j) {
+        double sum = 0.0;
+        for (std::size_t d = 0; d < m; ++d) {
+          sum += wilsonB[i * m + d] * wilsonB[j * m + d];
+        }
+        g[i * n + j] = sum;
+        g[j * n + i] = sum;
+      }
+    }
+    if (!internal::SymmetricEigen(g, n, eigenvalues, eigenvectors)) {
+      message = "the metric's eigen-decomposition did not converge";
+      return Status::kNotConverged;
+    }
+    double largest = 0.0;
+    for (double value : eigenvalues) {
+      largest = std::max(largest, std::abs(value));
+    }
+    const double cut = kGEigenCut * largest;
+    for (double value : eigenvalues) {
+      if (value > cut) {
+        ++active;
+      }
+      if (value > 0.0 && std::abs(value - cut) <= 1e-6 * cut) {
+        metric.nearCut = true;
+      }
+    }
+    metric.activeCount = active;
+    metric.eigenvalues.resize(active, 0.0);
+    metric.delocalised.assign(n * active, 0.0);
+    for (std::size_t c = 0; c < active; ++c) {
+      const std::size_t k = n - active + c;
+      metric.eigenvalues[c] = eigenvalues[k];
+      for (std::size_t i = 0; i < n; ++i) {
+        metric.delocalised[i * active + c] = eigenvectors[i * n + k];
+      }
+    }
+    metric.cartesianBasis.assign(m * active, 0.0);
+    for (std::size_t d = 0; d < m; ++d) {
+      for (std::size_t c = 0; c < active; ++c) {
+        double sum = 0.0;
+        for (std::size_t r = 0; r < n; ++r) {
+          sum += wilsonB[r * m + d] * metric.delocalised[r * active + c];
+        }
+        metric.cartesianBasis[d * active + c] = sum / std::sqrt(metric.eigenvalues[c]);
+      }
+    }
+    return Status::kOk;
+  }
+  std::vector<double> c(m * m, 0.0);
+  for (std::size_t r = 0; r < n; ++r) {
+    for (std::size_t i = 0; i < m; ++i) {
+      const double bi = wilsonB[r * m + i];
+      if (bi == 0.0) {
+        continue;
+      }
+      for (std::size_t j = i; j < m; ++j) {
+        c[i * m + j] += bi * wilsonB[r * m + j];
+      }
+    }
+  }
+  for (std::size_t i = 0; i < m; ++i) {
+    for (std::size_t j = 0; j < i; ++j) {
+      c[i * m + j] = c[j * m + i];
+    }
+  }
+  if (!internal::SymmetricEigen(c, m, eigenvalues, eigenvectors)) {
+    message = "the metric's eigen-decomposition did not converge";
+    return Status::kNotConverged;
+  }
+  double largest = 0.0;
+  for (double value : eigenvalues) {
+    largest = std::max(largest, std::abs(value));
+  }
+  const double cut = kGEigenCut * largest;
+  for (double value : eigenvalues) {
+    if (value > cut) {
+      ++active;
+    }
+    if (value > 0.0 && std::abs(value - cut) <= 1e-6 * cut) {
+      metric.nearCut = true;
+    }
+  }
+  metric.activeCount = active;
+  metric.eigenvalues.resize(active, 0.0);
+  metric.cartesianBasis.assign(m * active, 0.0);
+  for (std::size_t k = 0; k < active; ++k) {
+    const std::size_t column = m - active + k;
+    metric.eigenvalues[k] = eigenvalues[column];
+    for (std::size_t d = 0; d < m; ++d) {
+      metric.cartesianBasis[d * active + k] = eigenvectors[d * m + column];
+    }
+  }
+  metric.delocalised.assign(n * active, 0.0);
+  for (std::size_t r = 0; r < n; ++r) {
+    for (std::size_t k = 0; k < active; ++k) {
+      double sum = 0.0;
+      for (std::size_t d = 0; d < m; ++d) {
+        sum += wilsonB[r * m + d] * metric.cartesianBasis[d * active + k];
+      }
+      metric.delocalised[r * active + k] = sum / std::sqrt(metric.eigenvalues[k]);
+    }
+  }
+  CholeskyQROrthonormalise(metric.delocalised, n, active);
+  return Status::kOk;
+}
 
 Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
                                    std::span<const double> coordinates,
@@ -994,6 +1210,7 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
     coordinatesOut.primitives_ = std::move(primitives);
     coordinatesOut.rigidAtoms_ = std::move(rigidAtoms);
     coordinatesOut.rotationReferences_ = std::move(rotationReferences);
+    coordinatesOut.referenceGeneration_ += 1;
     return Status::kOk;
   }
 
@@ -1308,7 +1525,12 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
   coordinatesOut.primitives_ = std::move(primitives);
   coordinatesOut.rigidAtoms_ = std::move(rigidAtoms);
   coordinatesOut.rotationReferences_ = std::move(rotationReferences);
+  coordinatesOut.referenceGeneration_ += 1;
   return Status::kOk;
+}
+
+std::uint64_t InternalCoordinates::ReferenceGeneration() const noexcept {
+  return referenceGeneration_;
 }
 
 std::size_t InternalCoordinates::AtomCount() const noexcept { return atomicNumbers_.size(); }
@@ -1426,6 +1648,7 @@ std::vector<double> InternalCoordinates::SecondDerivative(std::size_t primitive,
 }
 
 void InternalCoordinates::RefreshReferences(std::span<const double> coordinates) {
+  referenceGeneration_ += 1;
   for (std::size_t r = 0; r < primitives_.size(); ++r) {
     if (primitives_[r].kind != PrimitiveKind::kRotation) {
       continue;
@@ -1475,7 +1698,7 @@ std::vector<double> InternalCoordinates::Difference(std::span<const double> to,
 }
 
 Status InternalCoordinates::Metric(std::span<const double> coordinates, InternalMetric& metric,
-                                   std::string& message) const {
+                                   std::string& message, MetricRoute route) const {
   metric = InternalMetric{};
   for (double value : coordinates) {
     if (!std::isfinite(value)) {
@@ -1484,90 +1707,137 @@ Status InternalCoordinates::Metric(std::span<const double> coordinates, Internal
     }
   }
   if (primitives_.empty()) {
+    metric.route = route == MetricRoute::kAuto ? MetricRoute::kG : route;
     return Status::kOk;
   }
-  const std::size_t n = primitives_.size();
-  metric.wilsonB = WilsonB(primitives_, coordinates, rigidAtoms_, rotationReferences_);
-  std::vector<double> g(n * n, 0.0);
-  for (std::size_t i = 0; i < n; ++i) {
-    for (std::size_t j = i; j < n; ++j) {
-      double sum = 0.0;
-      for (std::size_t d = 0; d < coordinates.size(); ++d) {
-        sum += metric.wilsonB[i * coordinates.size() + d] *
-               metric.wilsonB[j * coordinates.size() + d];
-      }
-      g[i * n + j] = sum;
-      g[j * n + i] = sum;
-    }
-  }
-  std::vector<double> eigenvalues;
-  std::vector<double> eigenvectors;
-  if (!internal::SymmetricEigen(g, n, eigenvalues, eigenvectors)) {
-    message = "the metric's eigen-decomposition did not converge";
-    return Status::kNotConverged;
-  }
-  double largest = 0.0;
-  for (double eigenvalue : eigenvalues) {
-    largest = std::max(largest, std::abs(eigenvalue));
-  }
-  std::size_t active = 0;
-  for (double eigenvalue : eigenvalues) {
-    if (eigenvalue > kGEigenCut * largest) {
-      ++active;
-    }
-  }
-  metric.activeCount = active;
-  metric.generalisedInverse.assign(n * n, 0.0);
-  metric.delocalised.assign(n * active, 0.0);
-  std::size_t column = 0;
-  for (std::size_t k = n - active; k < n; ++k) {
-    const double eigenvalue = eigenvalues[k];
-    for (std::size_t i = 0; i < n; ++i) {
-      for (std::size_t j = 0; j < n; ++j) {
-        metric.generalisedInverse[i * n + j] +=
-            eigenvectors[i * n + k] * eigenvectors[j * n + k] / eigenvalue;
-      }
-      metric.delocalised[i * active + column] = eigenvectors[i * n + k];
-    }
-    ++column;
-  }
-  return Status::kOk;
+  const std::vector<double> b =
+      WilsonB(primitives_, coordinates, rigidAtoms_, rotationReferences_);
+  return ComputeMetric(b, coordinates.size(), metric, message, route);
 }
 
 std::vector<double> InternalCoordinates::ToInternalGradient(
     const InternalMetric& metric, std::span<const double> cartesianGradient) const {
   const std::size_t n = primitives_.size();
   std::vector<double> internalGradient(n, 0.0);
-  if (n == 0) {
+  const std::size_t active = metric.activeCount;
+  const std::size_t dimension = cartesianGradient.size();
+  if (n == 0 || active == 0) {
     return internalGradient;
   }
-  const std::size_t dimension = cartesianGradient.size();
-  std::vector<double> contracted(n, 0.0);
+  // g_q = B C^+ g_x = B (V Lambda^-1 V^T g_x).
+  std::vector<double> scaled(active, 0.0);
+  for (std::size_t k = 0; k < active; ++k) {
+    double sum = 0.0;
+    for (std::size_t d = 0; d < dimension; ++d) {
+      sum += metric.cartesianBasis[d * active + k] * cartesianGradient[d];
+    }
+    scaled[k] = sum / metric.eigenvalues[k];
+  }
+  std::vector<double> covector(dimension, 0.0);
+  for (std::size_t d = 0; d < dimension; ++d) {
+    double sum = 0.0;
+    for (std::size_t k = 0; k < active; ++k) {
+      sum += metric.cartesianBasis[d * active + k] * scaled[k];
+    }
+    covector[d] = sum;
+  }
   for (std::size_t r = 0; r < n; ++r) {
     double sum = 0.0;
     for (std::size_t d = 0; d < dimension; ++d) {
-      sum += metric.wilsonB[r * dimension + d] * cartesianGradient[d];
+      sum += metric.wilsonB[r * dimension + d] * covector[d];
     }
-    contracted[r] = sum;
-  }
-  for (std::size_t i = 0; i < n; ++i) {
-    double sum = 0.0;
-    for (std::size_t j = 0; j < n; ++j) {
-      sum += metric.generalisedInverse[i * n + j] * contracted[j];
-    }
-    internalGradient[i] = sum;
+    internalGradient[r] = sum;
   }
   return internalGradient;
+}
+
+std::vector<double> InternalCoordinates::ToDelocalisedGradient(
+    const InternalMetric& metric, std::span<const double> cartesianGradient) const {
+  const std::size_t active = metric.activeCount;
+  const std::size_t dimension = cartesianGradient.size();
+  std::vector<double> gradient(active, 0.0);
+  for (std::size_t k = 0; k < active; ++k) {
+    double sum = 0.0;
+    for (std::size_t d = 0; d < dimension; ++d) {
+      sum += metric.cartesianBasis[d * active + k] * cartesianGradient[d];
+    }
+    gradient[k] = sum / std::sqrt(metric.eigenvalues[k]);
+  }
+  return gradient;
+}
+
+std::vector<double> InternalCoordinates::ApplyGeneralisedInverse(
+    const InternalMetric& metric, std::span<const double> vector) const {
+  const std::size_t n = primitives_.size();
+  const std::size_t active = metric.activeCount;
+  std::vector<double> result(n, 0.0);
+  if (n == 0 || active == 0 || vector.size() != n) {
+    return result;
+  }
+  const std::size_t dimension = metric.cartesianBasis.size() / active;
+  // w = B^T v, then G^- v = B (V Lambda^-2 V^T w).
+  std::vector<double> w(dimension, 0.0);
+  for (std::size_t r = 0; r < n; ++r) {
+    const double value = vector[r];
+    if (value == 0.0) {
+      continue;
+    }
+    for (std::size_t d = 0; d < dimension; ++d) {
+      w[d] += metric.wilsonB[r * dimension + d] * value;
+    }
+  }
+  std::vector<double> scaled(active, 0.0);
+  for (std::size_t k = 0; k < active; ++k) {
+    double sum = 0.0;
+    for (std::size_t d = 0; d < dimension; ++d) {
+      sum += metric.cartesianBasis[d * active + k] * w[d];
+    }
+    const double lambda = metric.eigenvalues[k];
+    scaled[k] = sum / (lambda * lambda);
+  }
+  std::vector<double> covector(dimension, 0.0);
+  for (std::size_t d = 0; d < dimension; ++d) {
+    double sum = 0.0;
+    for (std::size_t k = 0; k < active; ++k) {
+      sum += metric.cartesianBasis[d * active + k] * scaled[k];
+    }
+    covector[d] = sum;
+  }
+  for (std::size_t r = 0; r < n; ++r) {
+    double sum = 0.0;
+    for (std::size_t d = 0; d < dimension; ++d) {
+      sum += metric.wilsonB[r * dimension + d] * covector[d];
+    }
+    result[r] = sum;
+  }
+  return result;
 }
 
 Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
                                           std::span<const double> internalStep,
                                           BackTransformReport& report, std::vector<double>& out,
                                           std::string& message) const {
+  report = BackTransformReport{};
+  out.clear();
+  InternalMetric startMetric;
+  const Status metricStatus = Metric(coordinates, startMetric, message);
+  if (metricStatus != Status::kOk) {
+    return metricStatus;
+  }
+  InternalMetric outMetric;
+  return BackTransform(coordinates, internalStep, startMetric, report, out, outMetric, message);
+}
+
+Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
+                                          std::span<const double> internalStep,
+                                          const InternalMetric& startMetric,
+                                          BackTransformReport& report, std::vector<double>& out,
+                                          InternalMetric& outMetric, std::string& message) const {
   const std::size_t n = primitives_.size();
   const std::size_t dimension = coordinates.size();
   report = BackTransformReport{};
   out.clear();
+  outMetric = InternalMetric{};
   for (double value : coordinates) {
     if (!std::isfinite(value)) {
       message = "the geometry is not finite";
@@ -1583,94 +1853,178 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
   std::vector<double> current(coordinates.begin(), coordinates.end());
   if (n == 0) {
     out = std::move(current);
+    outMetric = startMetric;
     return Status::kOk;
   }
+  struct FrozenStep {
+    std::vector<double> displacement;
+    double projectedNorm = 0.0;
+  };
+  // The displacement of the frozen iteration: B^T G^- r = C^+ (B^T r), and
+  // the projected residual B (B^T G^- r): the reachable part of a residual
+  // that a redundant set cannot drive to zero.
+  const auto frozenStep = [&](const InternalMetric& metric,
+                              const std::vector<double>& residual) {
+    FrozenStep step;
+    step.displacement.assign(dimension, 0.0);
+    const std::size_t active = metric.activeCount;
+    if (active == 0) {
+      return step;
+    }
+    std::vector<double> w(dimension, 0.0);
+    for (std::size_t r = 0; r < n; ++r) {
+      const double value = residual[r];
+      if (value == 0.0) {
+        continue;
+      }
+      for (std::size_t d = 0; d < dimension; ++d) {
+        w[d] += metric.wilsonB[r * dimension + d] * value;
+      }
+    }
+    std::vector<double> scaled(active, 0.0);
+    for (std::size_t k = 0; k < active; ++k) {
+      double sum = 0.0;
+      for (std::size_t d = 0; d < dimension; ++d) {
+        sum += metric.cartesianBasis[d * active + k] * w[d];
+      }
+      scaled[k] = sum / metric.eigenvalues[k];
+    }
+    for (std::size_t d = 0; d < dimension; ++d) {
+      double sum = 0.0;
+      for (std::size_t k = 0; k < active; ++k) {
+        sum += metric.cartesianBasis[d * active + k] * scaled[k];
+      }
+      step.displacement[d] = sum;
+    }
+    double squares = 0.0;
+    for (std::size_t r = 0; r < n; ++r) {
+      double sum = 0.0;
+      for (std::size_t d = 0; d < dimension; ++d) {
+        sum += metric.wilsonB[r * dimension + d] * step.displacement[d];
+      }
+      squares += sum * sum;
+    }
+    step.projectedNorm = std::sqrt(squares);
+    return step;
+  };
+  const auto rawNormOf = [](const std::vector<double>& values) {
+    double squares = 0.0;
+    for (double value : values) {
+      squares += value * value;
+    }
+    return std::sqrt(squares);
+  };
   const std::vector<double> start = Values(coordinates);
   std::vector<double> target = start;
   for (std::size_t r = 0; r < n; ++r) {
     target[r] += internalStep[r];
   }
+  const InternalMetric* frozen = &startMetric;
+  InternalMetric fresh;
+  InternalMetric bestMetric;
   std::vector<double> firstOrder;
+  std::vector<double> bestPoint;
+  bool haveBest = false;
   double bestResidual = std::numeric_limits<double>::max();
   double bestRawResidual = 0.0;
-  std::vector<double> bestPoint;
-  std::size_t bestIteration = 0;
-  for (std::size_t iteration = 0; iteration < kMaxBackTransformIterations; ++iteration) {
-    InternalMetric metric;
-    const Status metricStatus = Metric(current, metric, message);
-    if (metricStatus != Status::kOk) {
-      return metricStatus;
-    }
-    const std::vector<double> residual = Difference(target, Values(current));
-    // G^- r, then B^T of it, then B of that: the reachable part of a residual
-    // that a redundant set cannot drive to zero.
-    std::vector<double> inverseResidual(n, 0.0);
-    for (std::size_t i = 0; i < n; ++i) {
-      double sum = 0.0;
-      for (std::size_t j = 0; j < n; ++j) {
-        sum += metric.generalisedInverse[i * n + j] * residual[j];
+  std::size_t freshCount = 0;
+  std::size_t innerIterations = 0;
+  std::size_t frozenCount = 0;
+  bool havePreviousRho = false;
+  double previousRho = 0.0;
+  std::vector<double> residual = Difference(target, Values(current));
+  for (;;) {
+    const FrozenStep step = frozenStep(*frozen, residual);
+    const bool rhoSmall = step.projectedNorm < kBackTransformTolerance;
+    const bool degraded = havePreviousRho && step.projectedNorm > 0.5 * previousRho;
+    const bool aged = frozenCount >= 3;
+    if (rhoSmall || degraded || aged) {
+      const Status metricStatus = Metric(current, fresh, message);
+      ++freshCount;
+      if (metricStatus != Status::kOk) {
+        return metricStatus;
       }
-      inverseResidual[i] = sum;
-    }
-    std::vector<double> displacement(dimension, 0.0);
-    for (std::size_t r = 0; r < n; ++r) {
+      const FrozenStep freshStep = frozenStep(fresh, residual);
+      const double rhoTrue = freshStep.projectedNorm;
+      const double rawNorm = rawNormOf(residual);
+      if (!haveBest || rhoTrue < bestResidual) {
+        haveBest = true;
+        bestResidual = rhoTrue;
+        bestRawResidual = rawNorm;
+        bestPoint = current;
+        bestMetric = fresh;
+      }
+      if (rhoTrue < kBackTransformTolerance) {
+        report.iterations = freshCount;
+        report.innerIterations = innerIterations;
+        report.refactors = freshCount > 0 ? freshCount - 1 : 0;
+        report.projectedResidual = rhoTrue;
+        report.rawResidual = rawNorm;
+        report.fellBackToFirstOrder = false;
+        out = std::move(current);
+        outMetric = std::move(fresh);
+        return Status::kOk;
+      }
+      if (freshCount > 3 && rhoTrue > 10.0 * bestResidual) {
+        break;
+      }
+      if (freshCount >= kMaxBackTransformIterations) {
+        break;
+      }
+      frozen = &fresh;
+      frozenCount = 0;
+      havePreviousRho = true;
+      previousRho = rhoTrue;
       for (std::size_t d = 0; d < dimension; ++d) {
-        displacement[d] += metric.wilsonB[r * dimension + d] * inverseResidual[r];
+        current[d] += freshStep.displacement[d];
       }
-    }
-    std::vector<double> projected(n, 0.0);
-    for (std::size_t r = 0; r < n; ++r) {
-      double sum = 0.0;
-      for (std::size_t d = 0; d < dimension; ++d) {
-        sum += metric.wilsonB[r * dimension + d] * displacement[d];
+      if (firstOrder.empty()) {
+        firstOrder = current;
       }
-      projected[r] = sum;
-    }
-    double projectedNorm = 0.0;
-    for (double value : projected) {
-      projectedNorm += value * value;
-    }
-    projectedNorm = std::sqrt(projectedNorm);
-    double rawNorm = 0.0;
-    for (double value : residual) {
-      rawNorm += value * value;
-    }
-    rawNorm = std::sqrt(rawNorm);
-    if (projectedNorm < bestResidual) {
-      bestResidual = projectedNorm;
-      bestRawResidual = rawNorm;
-      bestPoint = current;
-      bestIteration = iteration;
-    }
-    if (projectedNorm < kBackTransformTolerance) {
-      report.iterations = iteration;
-      report.projectedResidual = projectedNorm;
-      report.rawResidual = rawNorm;
-      report.fellBackToFirstOrder = false;
-      out = std::move(current);
-      return Status::kOk;
+      ++innerIterations;
+      ++frozenCount;
+      residual = Difference(target, Values(current));
+      continue;
     }
     for (std::size_t d = 0; d < dimension; ++d) {
-      current[d] += displacement[d];
+      current[d] += step.displacement[d];
     }
     if (firstOrder.empty()) {
       firstOrder = current;
     }
-    if (iteration > 3 && projectedNorm > 10.0 * bestResidual) {
-      break;
-    }
+    ++innerIterations;
+    ++frozenCount;
+    havePreviousRho = true;
+    previousRho = step.projectedNorm;
+    residual = Difference(target, Values(current));
   }
+  report.iterations = freshCount;
+  report.innerIterations = innerIterations;
+  report.refactors = freshCount > 0 ? freshCount - 1 : 0;
   report.rawResidual = bestRawResidual;
   report.projectedResidual = bestResidual;
-  if (bestResidual < kFallbackResidualCeiling) {
-    report.iterations = bestIteration;
+  if (haveBest && bestResidual < kFallbackResidualCeiling) {
     report.fellBackToFirstOrder = false;
     out = std::move(bestPoint);
+    outMetric = std::move(bestMetric);
     return Status::kOk;
   }
-  report.iterations = kMaxBackTransformIterations;
   report.fellBackToFirstOrder = true;
+  if (firstOrder.empty()) {
+    firstOrder.assign(coordinates.begin(), coordinates.end());
+    out = std::move(firstOrder);
+    outMetric = startMetric;
+    return Status::kOk;
+  }
+  InternalMetric firstMetric;
+  const Status firstStatus = Metric(firstOrder, firstMetric, message);
+  if (firstStatus != Status::kOk) {
+    return firstStatus;
+  }
+  report.iterations = freshCount + 1;
+  report.refactors = report.iterations - 1;
   out = std::move(firstOrder);
+  outMetric = std::move(firstMetric);
   return Status::kOk;
 }
 
