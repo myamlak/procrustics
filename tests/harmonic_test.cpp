@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <iomanip>
+#include <limits>
 #include <numbers>
 #include <sstream>
 #include <span>
@@ -17,6 +18,7 @@
 #include "model_surfaces.hpp"
 #include "procrustics/harmonic.hpp"
 #include "procrustics/surface.hpp"
+#include "procrustics/thermochemistry.hpp"
 
 namespace procrustics {
 namespace {
@@ -117,6 +119,48 @@ class QuarticBondSurface final : public Surface {
   double _c3;
   double _c4;
   double _r0;
+};
+
+/// Wraps a surface and injects one displaced-Hessian fault.
+class FaultyHessianSurface final : public Surface {
+ public:
+  enum class Fault {
+    kMissing,
+    kUnconverged,
+    kAsymmetric,
+    kNonFinite,
+  };
+
+  FaultyHessianSurface(Surface& inner, Fault fault) : _inner(inner), _fault(fault) {}
+
+  Status Evaluate(std::span<const double> coordinates, Request request, SurfacePoint& point,
+                  std::string& message) override {
+    if (!HasRequest(request, Request::kHessian)) {
+      return _inner.Evaluate(coordinates, request, point, message);
+    }
+    if (_fault == Fault::kMissing) {
+      const Status status = _inner.Evaluate(coordinates, Request::kEnergy, point, message);
+      point.fulfilled = Request::kEnergy;
+      point.hessian.clear();
+      return status;
+    }
+    const Status status = _inner.Evaluate(coordinates, request, point, message);
+    if (status != Status::kOk) {
+      return status;
+    }
+    if (_fault == Fault::kUnconverged) {
+      point.converged = false;
+    } else if (_fault == Fault::kAsymmetric && point.hessian.size() >= 9) {
+      point.hessian[1] += 1.0;
+    } else if (_fault == Fault::kNonFinite && !point.hessian.empty()) {
+      point.hessian[0] = std::numeric_limits<double>::quiet_NaN();
+    }
+    return Status::kOk;
+  }
+
+ private:
+  Surface& _inner;
+  Fault _fault;
 };
 
 /// A quartic polynomial expressed directly in the mass-weighted normal
@@ -467,6 +511,49 @@ TEST(HarmonicAnalysis, SaddleReportsOneImaginaryMode) {
   ExpectRelative(data.zeroPointEnergy, positiveZpe, 1e-12);
 }
 
+TEST(HarmonicAnalysis, MonatomicMoleculeHasNoModesOrRotation) {
+  const std::vector<double> coordinates = {1.0, -2.0, 0.5};
+  const std::vector<double> masses = {39.948};
+  const std::vector<double> hessian(9, 0.0);
+  HarmonicData data;
+  std::string message;
+  ASSERT_EQ(ComputeHarmonicData(coordinates, masses, hessian, data, message), Status::kOk)
+      << message;
+  EXPECT_EQ(data.atomCount, 1U);
+  EXPECT_DOUBLE_EQ(data.totalMass, 39.948);
+  EXPECT_FALSE(data.linear);
+  EXPECT_EQ(data.vibrationalModeCount, 0U);
+  EXPECT_EQ(data.imaginaryModeCount, 0U);
+  EXPECT_TRUE(data.eigenvalues.empty());
+  EXPECT_TRUE(data.frequenciesHartree.empty());
+  EXPECT_TRUE(data.frequencies.empty());
+  EXPECT_TRUE(data.imaginary.empty());
+  EXPECT_TRUE(data.normalModes.empty());
+  EXPECT_TRUE(data.normalToCartesian.empty());
+  EXPECT_TRUE(data.cartesianToNormal.empty());
+  EXPECT_DOUBLE_EQ(data.principalMoments[0], 0.0);
+  EXPECT_DOUBLE_EQ(data.principalMoments[1], 0.0);
+  EXPECT_DOUBLE_EQ(data.principalMoments[2], 0.0);
+  EXPECT_DOUBLE_EQ(data.rotationalConstants[0], 0.0);
+  EXPECT_DOUBLE_EQ(data.rotationalConstants[1], 0.0);
+  EXPECT_DOUBLE_EQ(data.rotationalConstants[2], 0.0);
+  EXPECT_DOUBLE_EQ(data.zeroPointEnergy, 0.0);
+
+  const ThermochemistryResult thermochemistry = ComputeThermochemistry(data, 0.0, {});
+  ASSERT_EQ(thermochemistry.status, Status::kOk) << thermochemistry.message;
+  ExpectRelative(thermochemistry.entropy, 154.84565973471442, 1e-10);
+  EXPECT_DOUBLE_EQ(thermochemistry.rotationalEntropy, 0.0);
+  EXPECT_DOUBLE_EQ(thermochemistry.vibrationalEntropy, 0.0);
+
+  QuarticBondSurface surface(0.36936, -0.42, 1.31, 1.81);
+  CubicQuarticOptions options;
+  CubicQuarticResult result;
+  EXPECT_EQ(ComputeCubicQuarticForceConstants(surface, coordinates, data, options, result,
+                                              message),
+            Status::kInvalidArgument);
+  EXPECT_NE(message.find("no vibrational modes"), std::string::npos) << message;
+}
+
 TEST(HarmonicAnalysis, RefusesInconsistentInputs) {
   const std::vector<double> coordinates = {0.0, 0.0, 0.0, 0.0, 0.0, 2.0};
   const std::vector<double> masses = {1.0, 1.0};
@@ -484,6 +571,19 @@ TEST(HarmonicAnalysis, RefusesInconsistentInputs) {
   EXPECT_EQ(ComputeHarmonicData(coordinates, masses, hessian, data, message),
             Status::kInvalidArgument);
   EXPECT_NE(message.find("symmetric"), std::string::npos) << message;
+  // The symmetry bar is relative to the largest element even when the whole
+  // matrix is tiny; a zero Hessian is symmetric.
+  std::vector<double> tiny(36, 0.0);
+  tiny[0] = 1e-12;
+  tiny[6] = 2e-12;
+  EXPECT_EQ(ComputeHarmonicData(coordinates, masses, tiny, data, message),
+            Status::kInvalidArgument);
+  EXPECT_NE(message.find("symmetric"), std::string::npos) << message;
+  std::vector<double> zero(36, 0.0);
+  EXPECT_EQ(ComputeHarmonicData(coordinates, masses, zero, data, message), Status::kOk)
+      << message;
+  EXPECT_EQ(data.vibrationalModeCount, 1U);
+  EXPECT_DOUBLE_EQ(data.frequenciesHartree[0], 0.0);
 }
 
 TEST(CubicQuarticForceConstants, DiatomicQuarticPolynomialIsExact) {
@@ -612,6 +712,66 @@ TEST(CubicQuarticForceConstants, PolynomialNormalModesAreExactToRoundoff) {
   }
   RecordProperty("polynomial_cubic_error", Scientific(cubicError));
   RecordProperty("polynomial_quartic_error", Scientific(quarticError));
+}
+
+TEST(CubicQuarticForceConstants, RefusesInvalidStepsAndFaultyHessians) {
+  const double mass0 = 1.00782503223;
+  const double mass1 = 15.99491461957;
+  const double r0 = 1.81;
+  const std::vector<double> coordinates = {0.0, 0.0, 0.0, 0.0, 0.0, r0};
+  const std::vector<double> masses = {mass0, mass1};
+  QuarticBondSurface good(0.36936, -0.42, 1.31, r0);
+  SurfacePoint centre;
+  std::string message;
+  ASSERT_EQ(good.Evaluate(coordinates, Request::kEnergy | Request::kHessian, centre, message),
+            Status::kOk)
+      << message;
+  HarmonicData harmonic;
+  ASSERT_EQ(ComputeHarmonicData(coordinates, masses, centre.hessian, harmonic, message),
+            Status::kOk)
+      << message;
+
+  CubicQuarticResult result;
+  CubicQuarticOptions options;
+  options.step = 0.0;
+  EXPECT_EQ(ComputeCubicQuarticForceConstants(good, coordinates, harmonic, options, result,
+                                              message),
+            Status::kInvalidArgument);
+  EXPECT_NE(message.find("step"), std::string::npos) << message;
+  options.step = -0.2;
+  EXPECT_EQ(ComputeCubicQuarticForceConstants(good, coordinates, harmonic, options, result,
+                                              message),
+            Status::kInvalidArgument);
+  options.step = 0.4;
+
+  FaultyHessianSurface missing(good, FaultyHessianSurface::Fault::kMissing);
+  EXPECT_EQ(ComputeCubicQuarticForceConstants(missing, coordinates, harmonic, options, result,
+                                              message),
+            Status::kUnsupported);
+  EXPECT_NE(message.find("Hessian"), std::string::npos) << message;
+  EXPECT_TRUE(result.cubic.empty());
+  EXPECT_TRUE(result.quartic.empty());
+
+  FaultyHessianSurface unconverged(good, FaultyHessianSurface::Fault::kUnconverged);
+  EXPECT_EQ(ComputeCubicQuarticForceConstants(unconverged, coordinates, harmonic, options,
+                                              result, message),
+            Status::kSurfaceFailed);
+  EXPECT_NE(message.find("converge"), std::string::npos) << message;
+  EXPECT_TRUE(result.cubic.empty());
+
+  FaultyHessianSurface asymmetric(good, FaultyHessianSurface::Fault::kAsymmetric);
+  EXPECT_EQ(ComputeCubicQuarticForceConstants(asymmetric, coordinates, harmonic, options,
+                                              result, message),
+            Status::kSurfaceFailed);
+  EXPECT_NE(message.find("symmetric"), std::string::npos) << message;
+  EXPECT_TRUE(result.cubic.empty());
+
+  FaultyHessianSurface nonFinite(good, FaultyHessianSurface::Fault::kNonFinite);
+  EXPECT_EQ(ComputeCubicQuarticForceConstants(nonFinite, coordinates, harmonic, options, result,
+                                              message),
+            Status::kSurfaceFailed);
+  EXPECT_NE(message.find("finite"), std::string::npos) << message;
+  EXPECT_TRUE(result.cubic.empty());
 }
 
 TEST(CubicQuarticForceConstants, MorseStepLadderConvergesToTheAnalyticForceConstants) {

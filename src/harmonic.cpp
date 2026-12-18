@@ -124,7 +124,7 @@ Status ComputeHarmonicData(std::span<const double> coordinates, std::span<const 
           std::max(maxAsymmetry, std::abs(hessian[i * dimension + j] - hessian[j * dimension + i]));
     }
   }
-  if (maxAsymmetry > 1e-8 * std::max(1.0, maxAbs)) {
+  if (maxAsymmetry > 1e-8 * maxAbs) {
     message = "harmonic data: the Hessian is not symmetric";
     return Status::kInvalidArgument;
   }
@@ -465,7 +465,7 @@ Status ComputeCubicQuarticForceConstants(Surface& surface, std::span<const doubl
                                                  hessian[j * dimension + i]));
       }
     }
-    if (asymmetry > 1e-8 * std::max(1.0, largest)) {
+    if (asymmetry > 1e-8 * largest) {
       text = "cubic/quartic force constants: a displaced Hessian is not symmetric";
       return Status::kSurfaceFailed;
     }
