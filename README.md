@@ -33,6 +33,12 @@ or wavefunctions.
   the run with a named reason; the result carries the constraint forces. A
   transition-state search refuses constraints, and L-BFGS serves frozen atoms
   only.
+- **Symmetry** — caller-supplied point-group operations (a 3×3 rotation and an
+  atom permutation each, the identity included). The library checks closure and
+  the start geometry's invariance, projects gradients and Cartesian steps onto
+  the invariant subspace, checks that the operations map frozen atoms and
+  constraints onto themselves, and records the start displacement, gradient
+  asymmetry, step corrections, group order and best-fit frame drift.
 - **Finite-difference surfaces** — `FiniteDifferenceSurface` wraps a surface
   that answers energies and gradients and serves a Hessian by central
   differences of its gradients (step `1e-3` Bohr by default), marked with
@@ -171,6 +177,15 @@ This release covers coordinates, optimisation and finite-difference surfaces.
 Vibrational analysis (harmonic frequencies, thermochemistry and vibrational
 perturbation theory) and intrinsic reaction coordinate following are not part
 of this release.
+
+## Migrating from 0.11.0
+
+Version 0.12.0 adds the symmetry seam: `SymmetryOperation`,
+`OptimizerOptions::symmetry` and `OptimizerOptions::symmetryTolerance`, and the
+result fields `symmetryStartDisplacement`, `symmetryStartGradientAsymmetry`,
+`symmetryMaxStepCorrection`, `symmetryGroupOrder`, `symmetryClosed`,
+`finalRotationAngle` and `finalTranslation`. New fields are inserted mid-struct
+in `OptimizerOptions`, so positional aggregate initialisation needs updating.
 
 ## Migrating from 0.10.0
 
