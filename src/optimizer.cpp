@@ -770,8 +770,8 @@ bool AllFinite(std::span<const double> values) {
 /// M = H_x - K and K = sum_r g_r d2q_r, the internal gradient contracted with
 /// every primitive's Cartesian second derivative. In factored form
 /// C^+ M C^+ = T V^T with T = V Lambda^-1 (V^T M V) Lambda^-1, so
-/// H_q = (B T)(B V)^T costs O(n^2 a + n m a + m a^2). The result is checked
-/// symmetric at 1e-10 relative.
+/// H_q = (B T)(B V)^T costs O(n^2 a + n m a + m^2 a + m a^2). The result is
+/// checked symmetric at 1e-10 relative.
 Status InternalHessianFromCartesian(const InternalCoordinates& internals,
                                     std::span<const double> coordinates,
                                     std::span<const double> cartesianGradient,
