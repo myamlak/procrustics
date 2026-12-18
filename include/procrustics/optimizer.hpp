@@ -306,8 +306,8 @@ struct OptimizationResult {
   /// Largest coordinate move of the start symmetrisation, Bohr; 0 without
   /// symmetry operations.
   double symmetryStartDisplacement = 0.0;
-  /// Largest component of g - P g at the start gradient, where P is the
-  /// symmetry projector; 0 without symmetry operations.
+  /// Euclidean norm of g - P g at the start gradient, where P is the symmetry
+  /// projector; 0 without symmetry operations.
   double symmetryStartGradientAsymmetry = 0.0;
   /// Largest correction the step projections made over the run, Bohr; 0
   /// without symmetry operations.
@@ -425,12 +425,13 @@ struct OptimizerOptions {
 /// entry; the start geometry is symmetrised and refused with
 /// Reason::kSymmetryInconsistent when the symmetrisation moves it by more than
 /// symmetryTolerance, the frozen and constraint sets must map onto themselves
-/// under every operation, and the start gradient asymmetry is refused in the
-/// same reason above 1e-6 of the gradient norm plus 1e-10. Every gradient and
-/// every Cartesian step is projected onto the invariant subspace; the start
-/// displacement, the start gradient asymmetry, the largest step correction,
-/// the group order, the closure flag and the best-fit rigid motion of the final
-/// geometry relative to the start are recorded.
+/// under every operation, and the start gradient asymmetry ||g - P g|| is
+/// refused in the same reason above 1e-6 of the gradient norm plus 1e-10.
+/// Every gradient and every Cartesian step is projected onto the invariant
+/// subspace; the start displacement, the Euclidean norm of the start gradient
+/// asymmetry, the largest step correction, the group order, the closure flag
+/// and the best-fit rigid motion of the final geometry relative to the start
+/// are recorded.
 ///
 /// \param surface What answers energies and gradients. It is evaluated at the
 /// start and once per trial step; a trial whose computation did not converge

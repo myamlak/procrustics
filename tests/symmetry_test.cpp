@@ -258,6 +258,26 @@ TEST(SymmetrySeam, Y3ACorruptedPermutationIsRefusedAtEntry) {
   EXPECT_EQ(result.surfaceCalls, 0U);
 }
 
+TEST(SymmetrySeam, ANonOrthogonalRotationIsRefusedAtEntry) {
+  SymmetryOperation operation;
+  operation.permutation.resize(12);
+  for (std::size_t atom = 0; atom < 12; ++atom) {
+    operation.permutation[atom] = static_cast<std::uint32_t>(atom);
+  }
+  const std::vector<int> numbers = BenzeneAtomicNumbers();
+  const std::vector<double> start = testing::BenzeneStart();
+  testing::ValenceForceField surface = testing::BenzeneForceField();
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kTric;
+  options.symmetry = {operation};
+  const OptimizationResult result = Optimize(surface, start, numbers, options);
+  EXPECT_EQ(result.status, Status::kInvalidArgument);
+  EXPECT_EQ(result.reason, Reason::kSymmetryInconsistent);
+  EXPECT_FALSE(result.symmetryClosed);
+  EXPECT_NE(result.message.find("orthogonal"), std::string::npos) << result.message;
+  EXPECT_EQ(result.surfaceCalls, 0U);
+}
+
 TEST(SymmetrySeam, Y4AnOffFrameStartIsRefusedAtEntry) {
   const std::vector<SymmetryOperation> operations = D6hOperations();
   const std::vector<int> numbers = BenzeneAtomicNumbers();
@@ -385,6 +405,38 @@ TEST(SymmetrySeam, LbfgsHonoursTheSymmetrySeam) {
   EXPECT_TRUE(result.symmetryClosed);
   EXPECT_LE(result.symmetryStartGradientAsymmetry, 1e-10);
   EXPECT_EQ(result.finalTranslation.size(), 3U);
+}
+
+TEST(SymmetrySeam, AProjectedTrialRebuildsItsMetricAtTheProjectedGeometry) {
+  const std::vector<SymmetryOperation> operations = D6hOperations();
+  const std::vector<int> numbers = BenzeneAtomicNumbers();
+  const std::vector<double> start = testing::BenzeneStart();
+  testing::ValenceForceField surface = testing::BenzeneForceField();
+  OptimizerOptions options;
+  options.coordinates = Coordinates::kRedundantInternal;
+  options.profile = Profile::kLoose;
+  options.maxIterations = 1;
+  options.symmetry = operations;
+  const std::size_t dimension = start.size();
+  options.initialHessian.assign(dimension * dimension, 0.0);
+  for (std::size_t i = 0; i < dimension; ++i) {
+    const std::size_t atom = i / 3;
+    options.initialHessian[i * dimension + i] =
+        1.0 + 0.5 * static_cast<double>(atom % 6);
+  }
+  const OptimizationResult result = Optimize(surface, start, numbers, options);
+  ASSERT_FALSE(result.trajectory.empty());
+  const StepRecord& first = result.trajectory.front();
+  RecordProperty("f1_correction", Scientific(first.symmetryCorrection));
+  RecordProperty("f1_max_correction", Scientific(result.symmetryMaxStepCorrection));
+  RecordProperty("f1_metric_builds", std::to_string(first.metricBuilds));
+  RecordProperty("f1_back_transform_iterations",
+                 std::to_string(first.backTransformIterations));
+  EXPECT_GT(first.symmetryCorrection, 1e-6);
+  EXPECT_GE(result.notes.symmetryCorrectionsAbove1e6, 1U);
+  // The first row's build is the start metric, its back-transformation's
+  // fresh evaluations, and the metric rebuilt at the projected trial point.
+  EXPECT_EQ(first.metricBuilds, first.backTransformIterations + 2U);
 }
 
 TEST(SymmetrySeam, Y7AConstraintOrFrozenAtomWithoutAnImageIsRefused) {

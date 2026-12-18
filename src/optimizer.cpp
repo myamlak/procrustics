@@ -1210,8 +1210,9 @@ struct SymmetrySeam {
   std::size_t atomCount = 0;
   std::vector<SymmetryOperation> operations;
 
-  /// Validates the operations (finite rotations, bijective permutations, and
-  /// closure with matrices within 1e-10 and permutations exactly equal).
+  /// Validates the operations (finite orthogonal rotations within 1e-10,
+  /// bijective permutations, and closure with matrices within 1e-10 and
+  /// permutations exactly equal).
   bool Prepare(const std::vector<SymmetryOperation>& input, std::size_t atoms,
                std::string& message) {
     operations.clear();
@@ -1243,6 +1244,23 @@ struct SymmetrySeam {
           return false;
         }
         seen[image] = true;
+      }
+      double orthogonality = 0.0;
+      for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+          double sum = 0.0;
+          for (int inner = 0; inner < 3; ++inner) {
+            sum += operation.rotation[3 * inner + row] *
+                   operation.rotation[3 * inner + column];
+          }
+          const double identity = row == column ? 1.0 : 0.0;
+          orthogonality = std::max(orthogonality, std::abs(sum - identity));
+        }
+      }
+      if (orthogonality > 1e-10) {
+        closed = false;
+        message = "a symmetry rotation is not orthogonal";
+        return false;
       }
     }
     for (const SymmetryOperation& left : operations) {
@@ -1380,9 +1398,9 @@ struct SymmetrySeam {
   }
 };
 
-/// Refuses a start gradient whose asymmetry exceeds 1e-6 of its norm plus
-/// 1e-10; otherwise replaces it with the projected gradient. Returns false
-/// with the message filled when the gradient is refused.
+/// Refuses a start gradient whose asymmetry norm ||g - P g|| exceeds 1e-6 of
+/// ||g|| plus 1e-10; otherwise replaces it with the projected gradient. Returns
+/// false with the message filled when the gradient is refused.
 bool ProjectStartGradient(const SymmetrySeam& symmetry, std::vector<double>& gradient,
                           double& asymmetry, std::string& message) {
   if (!symmetry.active) {
@@ -1391,10 +1409,12 @@ bool ProjectStartGradient(const SymmetrySeam& symmetry, std::vector<double>& gra
   }
   std::vector<double> projected = gradient;
   symmetry.Project(projected);
-  asymmetry = 0.0;
+  double sumSquares = 0.0;
   for (std::size_t i = 0; i < gradient.size(); ++i) {
-    asymmetry = std::max(asymmetry, std::abs(projected[i] - gradient[i]));
+    const double difference = projected[i] - gradient[i];
+    sumSquares += difference * difference;
   }
+  asymmetry = std::sqrt(sumSquares);
   if (asymmetry > 1e-6 * NormOf(gradient) + 1e-10) {
     message = "the start gradient is not symmetric under the supplied operations (asymmetry " +
               std::to_string(asymmetry) + ")";
@@ -2572,11 +2592,12 @@ OptimizationResult OptimizeCore(Surface& surface, std::span<const double> start,
     }
   };
   // Projects the trial displacement onto the symmetry-invariant subspace:
-  // x_new <- x + P(x_new - x), recording the largest correction made.
+  // x_new <- x + P(x_new - x), recording the largest correction made and
+  // returning it.
   const auto projectStep = [&](std::vector<double>& point,
                                const std::vector<double>& previous) {
     if (!symmetry.active) {
-      return;
+      return 0.0;
     }
     std::vector<double> displacement(dimension, 0.0);
     for (std::size_t i = 0; i < dimension; ++i) {
@@ -2596,6 +2617,7 @@ OptimizationResult OptimizeCore(Surface& surface, std::span<const double> start,
     }
     StepRecord& row = result.trajectory.back();
     row.symmetryCorrection = std::max(row.symmetryCorrection, correction);
+    return correction;
   };
 
   for (std::size_t iteration = 0; iteration <= options.maxIterations; ++iteration) {
@@ -3095,6 +3117,7 @@ OptimizationResult OptimizeCore(Surface& surface, std::span<const double> start,
         return result;
       }
       bool snapped = false;
+      double symmetryCorrection = 0.0;
       if (constrained) {
         for (std::size_t atom : frozenAtoms) {
           for (std::size_t d = 0; d < 3; ++d) {
@@ -3104,7 +3127,7 @@ OptimizationResult OptimizeCore(Surface& surface, std::span<const double> start,
             trial[3 * atom + d] = startCoordinates[3 * atom + d];
           }
         }
-        projectStep(trial, coordinates);
+        symmetryCorrection = projectStep(trial, coordinates);
         // A dihedral primitive's derivative is singular at a linear bond
         // angle; the trial may not carry a constrained dihedral there.
         for (std::size_t k = 0; k < equationPrimitive.size(); ++k) {
@@ -3125,16 +3148,17 @@ OptimizationResult OptimizeCore(Surface& surface, std::span<const double> start,
           }
         }
       } else if (symmetry.active) {
-        projectStep(trial, coordinates);
+        symmetryCorrection = projectStep(trial, coordinates);
       }
       for (std::size_t i = 0; i < dimension; ++i) {
         cartesianStep[i] = trial[i] - coordinates[i];
       }
       coordinates = trial;
       std::size_t snappedBuilds = 0;
-      if (snapped) {
-        // The frozen snap moved the trial off the point the trial metric was
-        // built at; the cached trial metric must belong to the snapped point.
+      if (snapped || symmetryCorrection > 0.0) {
+        // The frozen snap or the symmetry projection moved the trial off the
+        // point the trial metric was built at; the cached trial metric must
+        // belong to the final trial point.
         InternalMetric snappedMetric;
         const auto snapClock = std::chrono::steady_clock::now();
         const Status snapStatus = internals.Metric(coordinates, snappedMetric, text);
