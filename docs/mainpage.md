@@ -53,6 +53,17 @@ matrix, the metric, the back-transformation and second derivatives.
 @brief The RFO and L-BFGS optimisers, constraints, transition-state searches,
 finite-difference surfaces, convergence profiles and result records.
 
+## Migrating from 0.10.0
+
+Version 0.11.0 removes `InternalMetric::generalisedInverse` (use
+`InternalCoordinates::ApplyGeneralisedInverse` for its action,
+`ToInternalGradient` for the internal gradient, or `ComputeMetric` from a
+Wilson B matrix), changes `BackTransformReport::iterations` to count fresh
+metric evaluations, inserts new public fields in `BackTransformReport` and
+`StepRecord`, and chooses the `C = B^T B` metric route automatically when the
+primitive count exceeds 3N. See the README's migration section for the full
+list.
+
 ## Versioning
 
 Semantic Versioning, with the version identifier in `CMakeLists.txt` and the

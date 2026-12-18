@@ -254,8 +254,8 @@ struct StepRecord {
   std::uint32_t metricBuilds = 0;
   /// Which algebra the step's metric used; kAuto where no metric is involved.
   MetricRoute metricRoute = MetricRoute::kAuto;
-  /// True when one of the step's metrics had an eigenvalue within (1 +/- 1e-6)
-  /// of the rank cut.
+  /// True when the loop-head metric or any metric the back-transformation
+  /// evaluated had an eigenvalue within (1 +/- 1e-6) of the rank cut.
   bool metricNearCut = false;
   /// Wall time spent in the step's internal-coordinate algebra: metric builds,
   /// the delocalised Hessian product and the back-transformation.

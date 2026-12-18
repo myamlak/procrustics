@@ -2735,7 +2735,8 @@ OptimizationResult Optimize(Surface& surface, std::span<const double> start,
       stepRow.backTransformResidual = backTransform.projectedResidual;
       stepRow.backTransformFallback = backTransform.fellBackToFirstOrder;
       stepRow.metricBuilds += static_cast<std::uint32_t>(backTransform.iterations + snappedBuilds);
-      stepRow.metricNearCut = stepRow.metricNearCut || trialMetric.nearCut;
+      stepRow.metricNearCut =
+          stepRow.metricNearCut || backTransform.nearCut || trialMetric.nearCut;
       stepRow.algebraSeconds = algebraSeconds;
     } else {
       // P H P + 1e3 (I - P) on the rigid modes, with P formed by projecting

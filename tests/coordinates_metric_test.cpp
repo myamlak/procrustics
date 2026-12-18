@@ -264,6 +264,63 @@ std::vector<double> ApplyWilsonB(const InternalMetric& metric, std::span<const d
   return result;
 }
 
+std::vector<double> ContractWithStoredBasis(const InternalMetric& metric,
+                                            std::span<const double> internal) {
+  const std::size_t active = metric.activeCount;
+  std::vector<double> result(active, 0.0);
+  if (active == 0) {
+    return result;
+  }
+  const std::size_t n = metric.delocalised.size() / active;
+  for (std::size_t k = 0; k < active; ++k) {
+    double sum = 0.0;
+    for (std::size_t r = 0; r < n; ++r) {
+      sum += metric.delocalised[r * active + k] * internal[r];
+    }
+    result[k] = sum;
+  }
+  return result;
+}
+
+/// The raw C-route reconstruction Lambda^-1/2 V^T g_x; it agrees with the
+/// stored basis only to the raw orthogonality defect and is not the gradient
+/// the step basis uses.
+std::vector<double> RawDelocalisedGradient(const InternalMetric& metric,
+                                           std::span<const double> cartesian) {
+  const std::size_t active = metric.activeCount;
+  std::vector<double> result(active, 0.0);
+  if (active == 0) {
+    return result;
+  }
+  const std::size_t dimension = metric.cartesianBasis.size() / active;
+  for (std::size_t k = 0; k < active; ++k) {
+    double sum = 0.0;
+    for (std::size_t d = 0; d < dimension; ++d) {
+      sum += metric.cartesianBasis[d * active + k] * cartesian[d];
+    }
+    result[k] = sum / std::sqrt(metric.eigenvalues[k]);
+  }
+  return result;
+}
+
+std::vector<double> ReconstructPrimitiveGradient(const InternalMetric& metric,
+                                                  std::span<const double> delocalised) {
+  const std::size_t active = metric.activeCount;
+  if (active == 0) {
+    return {};
+  }
+  const std::size_t n = metric.delocalised.size() / active;
+  std::vector<double> result(n, 0.0);
+  for (std::size_t r = 0; r < n; ++r) {
+    double sum = 0.0;
+    for (std::size_t k = 0; k < active; ++k) {
+      sum += metric.delocalised[r * active + k] * delocalised[k];
+    }
+    result[r] = sum;
+  }
+  return result;
+}
+
 /// The largest distance between x and ref after the best proper rotation
 /// (Horn's quaternion: the top eigenvector of the 4x4 matrix built from the
 /// correlation S = sum_i x_i ref_i^T). The back-transformation leaves the
@@ -1122,6 +1179,269 @@ TEST(MetricRoutes, RecordsTheMetricTiming) {
   for (const auto& [key, value] : properties) {
     RecordProperty(key, value);
   }
+}
+
+TEST(MetricRoutes, DelocalisedGradientMatchesTheOrthonormalBasis) {
+  std::mt19937 generator(20261221U);
+  std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+  for (const MetricFixture& fixture : BuildMetricFixtures()) {
+    const std::size_t dimension = fixture.coordinates.size();
+    std::vector<double> cartesian(dimension, 0.0);
+    for (double& value : cartesian) {
+      value = uniform(generator);
+    }
+    const InternalMetric gRoute = MetricFor(fixture.internals, fixture.coordinates,
+                                            MetricRoute::kG, fixture.name + " G");
+    const InternalMetric cRoute = MetricFor(fixture.internals, fixture.coordinates,
+                                            MetricRoute::kC, fixture.name + " C");
+    for (const InternalMetric* metric : {&gRoute, &cRoute}) {
+      const std::vector<double> gradient =
+          fixture.internals.ToDelocalisedGradient(*metric, cartesian);
+      const std::vector<double> internal =
+          fixture.internals.ToInternalGradient(*metric, cartesian);
+      const std::vector<double> contract = ContractWithStoredBasis(*metric, internal);
+      EXPECT_LE(RelativeDifference(contract, gradient), 1e-12)
+          << fixture.name << ": g_d against U^T g_q";
+    }
+    const std::vector<double> gradientG =
+        fixture.internals.ToDelocalisedGradient(gRoute, cartesian);
+    const std::vector<double> gradientC =
+        fixture.internals.ToDelocalisedGradient(cRoute, cartesian);
+    const std::vector<double> reconstructedG =
+        ReconstructPrimitiveGradient(gRoute, gradientG);
+    const std::vector<double> reconstructedC =
+        ReconstructPrimitiveGradient(cRoute, gradientC);
+    EXPECT_LE(RelativeDifference(reconstructedG, reconstructedC), 1e-9)
+        << fixture.name << ": delocalised gradient between routes";
+  }
+  {
+    const MoleculeFixture benzene = MoleculeFixtures()[1];
+    CoordinateOptions options;
+    InternalCoordinates internals;
+    std::string message;
+    ASSERT_EQ(InternalCoordinates::Create(benzene.atomicNumbers, benzene.coordinates, options,
+                                          internals, message),
+              Status::kOk)
+        << message;
+    const std::size_t n = internals.PrimitiveCount();
+    const std::size_t m = benzene.coordinates.size();
+    ASSERT_EQ(n, 54U);
+    ASSERT_EQ(m, 36U);
+
+    std::vector<double> lambda;
+    for (int i = 0; i < 30; ++i) {
+      lambda.push_back(1.0 - 0.03 * static_cast<double>(i));
+    }
+    for (const double factor : {1.5e-8, 1.2e-8, 0.8e-8, 0.5e-8}) {
+      lambda.push_back(factor);
+    }
+    const SyntheticSpectrum cluster =
+        MakeSynthetic("f1_cluster", n, m, lambda, 11);
+    InternalMetric clusterG;
+    InternalMetric clusterC;
+    ASSERT_EQ(ComputeMetric(cluster.b, m, clusterG, message, MetricRoute::kG), Status::kOk)
+        << message;
+    ASSERT_EQ(ComputeMetric(cluster.b, m, clusterC, message, MetricRoute::kC), Status::kOk)
+        << message;
+    EXPECT_EQ(clusterG.activeCount, 32U);
+    EXPECT_EQ(clusterC.activeCount, 32U);
+    std::vector<double> cartesian(m, 0.0);
+    for (double& value : cartesian) {
+      value = uniform(generator);
+    }
+    const std::vector<double> gradientG =
+        internals.ToDelocalisedGradient(clusterG, cartesian);
+    const std::vector<double> gradientC =
+        internals.ToDelocalisedGradient(clusterC, cartesian);
+    const std::vector<double> internalG =
+        internals.ToInternalGradient(clusterG, cartesian);
+    const std::vector<double> internalC =
+        internals.ToInternalGradient(clusterC, cartesian);
+    const std::vector<double> contractG = ContractWithStoredBasis(clusterG, internalG);
+    const std::vector<double> contractC = ContractWithStoredBasis(clusterC, internalC);
+    EXPECT_LE(RelativeDifference(contractG, gradientG), 1e-12);
+    EXPECT_LE(RelativeDifference(contractC, gradientC), 1e-12);
+    const std::vector<double> rawC = RawDelocalisedGradient(clusterC, cartesian);
+    const double rawGap = RelativeDifference(rawC, gradientC);
+    const double routeGap = RelativeDifference(
+        ReconstructPrimitiveGradient(clusterG, gradientG),
+        ReconstructPrimitiveGradient(clusterC, gradientC));
+    RecordProperty("f1_cluster_raw_gradient_gap", Scientific(rawGap));
+    RecordProperty("f1_cluster_route_gradient_gap", Scientific(routeGap));
+    EXPECT_GT(rawGap, 1e-10) << "raw C-route gradient differs from the stored basis";
+    EXPECT_LE(routeGap, 1e-6) << "G and C route delocalised gradients";
+  }
+  {
+    const MoleculeFixture benzene = MoleculeFixtures()[1];
+    CoordinateOptions options;
+    InternalCoordinates internals;
+    std::string message;
+    ASSERT_EQ(InternalCoordinates::Create(benzene.atomicNumbers, benzene.coordinates, options,
+                                          internals, message),
+              Status::kOk)
+        << message;
+    const std::size_t n = internals.PrimitiveCount();
+    const std::size_t m = benzene.coordinates.size();
+    std::vector<double> lambda;
+    for (int i = 0; i < 34; ++i) {
+      lambda.push_back(1.0 + 0.05 * static_cast<double>(i));
+    }
+    const double largest = lambda.back();
+    lambda.push_back(1.0000001e-8 * largest);
+    lambda.push_back(0.9999999e-8 * largest);
+    const SyntheticSpectrum straddling =
+        MakeSynthetic("f1_straddle", n, m, lambda, 22);
+    std::vector<double> cartesian(m, 0.0);
+    for (double& value : cartesian) {
+      value = uniform(generator);
+    }
+    for (const MetricRoute route : {MetricRoute::kG, MetricRoute::kC}) {
+      InternalMetric metric;
+      ASSERT_EQ(ComputeMetric(straddling.b, m, metric, message, route), Status::kOk)
+          << message;
+      EXPECT_TRUE(metric.nearCut);
+      const std::vector<double> gradient = internals.ToDelocalisedGradient(metric, cartesian);
+      const std::vector<double> internal = internals.ToInternalGradient(metric, cartesian);
+      const std::vector<double> contract = ContractWithStoredBasis(metric, internal);
+      EXPECT_LE(RelativeDifference(contract, gradient), 1e-12)
+          << "route " << static_cast<int>(route);
+    }
+  }
+}
+
+TEST(MetricRoutes, OvershootingFrozenStepKeepsTheStartGeometry) {
+  const std::vector<double> coordinates =
+      Bohr({0.0, 0.0, 0.13, 0.0, 0.80, -0.50, 0.0, -0.72, -0.45});
+  const std::vector<int> atomicNumbers = {8, 1, 1};
+  std::vector<RequiredPrimitive> required;
+  required.push_back({PrimitiveKind::kBond, {0, 1, 0, 0}});
+  required.push_back({PrimitiveKind::kBond, {0, 2, 0, 0}});
+  required.push_back({PrimitiveKind::kAngle, {1, 0, 2, 0}});
+  CoordinateOptions options;
+  options.cartesian = true;
+  options.required = required;
+  InternalCoordinates internals;
+  std::string message;
+  ASSERT_EQ(InternalCoordinates::Create(atomicNumbers, coordinates, options, internals, message),
+            Status::kOk)
+      << message;
+  const std::size_t n = internals.PrimitiveCount();
+  const std::size_t dimension = coordinates.size();
+  ASSERT_EQ(n, 12U);
+  ASSERT_EQ(dimension, 9U);
+  const InternalMetric startMetric =
+      MetricFor(internals, coordinates, MetricRoute::kG, "f2_cartesian_water");
+  ASSERT_EQ(startMetric.activeCount, 9U);
+  const std::size_t active = startMetric.activeCount;
+
+  // A small range component (projected residual 1e-8) plus a large component
+  // in the orthogonal complement: the frozen step moves along the range part,
+  // and the fresh metric at the moved point projects the large complement
+  // into its range, overshooting far above the 1e-6 fallback ceiling.
+  DeterministicRandom random(1234);
+  std::vector<double> v(n, 0.0);
+  for (double& value : v) {
+    value = random.Signed();
+  }
+  std::vector<double> projected(active, 0.0);
+  for (std::size_t k = 0; k < active; ++k) {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      sum += startMetric.delocalised[i * active + k] * v[i];
+    }
+    projected[k] = sum;
+  }
+  std::vector<double> nullVector = v;
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t k = 0; k < active; ++k) {
+      nullVector[i] -= startMetric.delocalised[i * active + k] * projected[k];
+    }
+  }
+  double norm = 0.0;
+  for (double value : nullVector) {
+    norm += value * value;
+  }
+  norm = std::sqrt(norm);
+  for (double& value : nullVector) {
+    value /= norm;
+  }
+  std::vector<double> coefficients(active, 0.0);
+  for (double& value : coefficients) {
+    value = random.Signed();
+  }
+  double coefficientNorm = 0.0;
+  for (double value : coefficients) {
+    coefficientNorm += value * value;
+  }
+  coefficientNorm = std::sqrt(coefficientNorm);
+  for (double& value : coefficients) {
+    value /= coefficientNorm;
+  }
+  std::vector<double> rangeVector(n, 0.0);
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t k = 0; k < active; ++k) {
+      rangeVector[i] += startMetric.delocalised[i * active + k] * coefficients[k];
+    }
+  }
+  std::vector<double> step(n, 0.0);
+  for (std::size_t i = 0; i < n; ++i) {
+    step[i] = 1e-8 * rangeVector[i] + 1000.0 * nullVector[i];
+  }
+
+  std::string oldMessage;
+  const OldBackTransformResult reference =
+      OldBackTransform(internals, coordinates, step, oldMessage);
+  ASSERT_GT(reference.metrics, 0U) << oldMessage;
+  EXPECT_FALSE(reference.fellBack);
+  EXPECT_NEAR(reference.projectedResidual, 1e-8, 2e-9);
+  double startDifference = 0.0;
+  for (std::size_t i = 0; i < dimension; ++i) {
+    startDifference =
+        std::max(startDifference, std::abs(reference.coordinates[i] - coordinates[i]));
+  }
+  EXPECT_LE(startDifference, 1e-9);
+
+  BackTransformReport report;
+  std::vector<double> out;
+  InternalMetric outMetric;
+  std::string newMessage;
+  ASSERT_EQ(internals.BackTransform(coordinates, step, startMetric, report, out, outMetric,
+                                    newMessage),
+            Status::kOk)
+      << newMessage;
+  EXPECT_FALSE(report.fellBackToFirstOrder);
+  EXPECT_NEAR(report.projectedResidual, reference.projectedResidual, 1e-9);
+  double difference = 0.0;
+  for (std::size_t i = 0; i < dimension; ++i) {
+    difference = std::max(difference, std::abs(out[i] - coordinates[i]));
+  }
+  EXPECT_LE(difference, 1e-9)
+      << "the overshooting frozen step must keep the start as the best point";
+}
+
+TEST(MetricRoutes, BackTransformReportCarriesTheNearCutFlag) {
+  const MoleculeFixture water = MoleculeFixtures()[0];
+  CoordinateOptions options;
+  InternalCoordinates internals;
+  std::string message;
+  ASSERT_EQ(InternalCoordinates::Create(water.atomicNumbers, water.coordinates, options,
+                                        internals, message),
+            Status::kOk)
+      << message;
+  InternalMetric startMetric =
+      MetricFor(internals, water.coordinates, MetricRoute::kG, "near_cut");
+  const std::size_t n = internals.PrimitiveCount();
+  EXPECT_FALSE(startMetric.nearCut);
+  startMetric.nearCut = true;
+  const std::vector<double> step(n, 0.0);
+  BackTransformReport report;
+  std::vector<double> out;
+  InternalMetric outMetric;
+  ASSERT_EQ(internals.BackTransform(water.coordinates, step, startMetric, report, out,
+                                    outMetric, message),
+            Status::kOk)
+      << message;
+  EXPECT_TRUE(report.nearCut);
 }
 
 }  // namespace

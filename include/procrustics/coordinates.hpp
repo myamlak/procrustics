@@ -129,6 +129,9 @@ struct BackTransformReport {
   /// True when the iteration did not converge and the first-order step was
   /// taken instead; the caller should treat the step as approximate.
   bool fellBackToFirstOrder = false;
+  /// True when the start metric or any fresh metric inside the iteration had
+  /// an eigenvalue within (1 +/- 1e-6) of the rank cut.
+  bool nearCut = false;
 };
 
 /// Which algebra computes a metric.
@@ -188,7 +191,8 @@ struct InternalMetric {
 /// \param message Receives an explanation on a non-ok status.
 /// \param route Which algebra to use.
 /// \returns Status::kOk; Status::kNotConverged when the eigen-decomposition
-/// does not converge; Status::kInvalidArgument for a zero Cartesian
+/// does not converge or the C route's Cholesky factorisation of the
+/// delocalised basis fails; Status::kInvalidArgument for a zero Cartesian
 /// dimension, a size that is not a multiple of it, or a non-finite matrix.
 /// \ingroup procrustics-coordinates
 Status ComputeMetric(std::span<const double> wilsonB, std::size_t cartesianCount,
@@ -327,7 +331,7 @@ class InternalCoordinates {
   /// \param route Which algebra to use; kAuto picks C when nPrim > 3N.
   /// \returns Status::kOk; Status::kInvalidArgument when a coordinate is not
   /// finite; Status::kNotConverged when the metric's eigen-decomposition does
-  /// not converge.
+  /// not converge or the C route's Cholesky factorisation fails.
   Status Metric(std::span<const double> coordinates, InternalMetric& metric,
                 std::string& message, MetricRoute route = MetricRoute::kAuto) const;
 
@@ -338,8 +342,9 @@ class InternalCoordinates {
   std::vector<double> ToInternalGradient(const InternalMetric& metric,
                                          std::span<const double> cartesianGradient) const;
 
-  /// The internal gradient in the delocalised basis, g_d = U^T g_q =
-  /// Lambda^-1/2 V^T g_x.
+  /// The internal gradient in the delocalised basis, g_d = U^T g_q with the
+  /// stored basis U (the C route's re-orthonormalised basis, not the raw
+  /// B V Lambda^-1/2 reconstruction).
   /// \param metric The metric at the same geometry.
   /// \param cartesianGradient The Cartesian gradient, 3N values.
   /// \returns The delocalised gradient, activeCount values.

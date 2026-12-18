@@ -948,10 +948,11 @@ bool CholeskyLower(std::vector<double>& matrix, std::size_t n) {
 
 /// Orthonormalises the columns of an n x a matrix (row-major) by CholeskyQR:
 /// S = U^T U = L L^T and U <- U L^{-T}. A second pass runs if the first
-/// leaves an orthogonality defect above 1e-10.
-void CholeskyQROrthonormalise(std::vector<double>& u, std::size_t n, std::size_t a) {
+/// leaves an orthogonality defect above 1e-10. Returns false when a Cholesky
+/// factorisation fails, leaving the basis unguaranteed.
+bool CholeskyQROrthonormalise(std::vector<double>& u, std::size_t n, std::size_t a) {
   if (a == 0) {
-    return;
+    return true;
   }
   for (int pass = 0; pass < 2; ++pass) {
     std::vector<double> s(a * a, 0.0);
@@ -966,7 +967,7 @@ void CholeskyQROrthonormalise(std::vector<double>& u, std::size_t n, std::size_t
       }
     }
     if (!CholeskyLower(s, a)) {
-      return;
+      return false;
     }
     // Solve L y = row for each row in place.
     for (std::size_t i = 0; i < n; ++i) {
@@ -989,9 +990,10 @@ void CholeskyQROrthonormalise(std::vector<double>& u, std::size_t n, std::size_t
       }
     }
     if (defect <= 1e-10) {
-      break;
+      return true;
     }
   }
+  return true;
 }
 
 }  // namespace
@@ -1131,7 +1133,11 @@ Status ComputeMetric(std::span<const double> wilsonB, std::size_t cartesianCount
       metric.delocalised[r * active + k] = sum / std::sqrt(metric.eigenvalues[k]);
     }
   }
-  CholeskyQROrthonormalise(metric.delocalised, n, active);
+  if (!CholeskyQROrthonormalise(metric.delocalised, n, active)) {
+    message = "the delocalised basis's Cholesky factorisation failed";
+    metric = InternalMetric{};
+    return Status::kNotConverged;
+  }
   return Status::kOk;
 }
 
@@ -1753,15 +1759,22 @@ std::vector<double> InternalCoordinates::ToInternalGradient(
 
 std::vector<double> InternalCoordinates::ToDelocalisedGradient(
     const InternalMetric& metric, std::span<const double> cartesianGradient) const {
+  const std::size_t n = primitives_.size();
   const std::size_t active = metric.activeCount;
-  const std::size_t dimension = cartesianGradient.size();
   std::vector<double> gradient(active, 0.0);
+  if (n == 0 || active == 0 || cartesianGradient.size() != metric.cartesianBasis.size() / active) {
+    return gradient;
+  }
+  // U^T g_q with the stored U: the C route re-orthonormalises U by
+  // CholeskyQR, so the raw Lambda^-1/2 V^T g_x is not the gradient in the
+  // basis the step uses.
+  const std::vector<double> internalGradient = ToInternalGradient(metric, cartesianGradient);
   for (std::size_t k = 0; k < active; ++k) {
     double sum = 0.0;
-    for (std::size_t d = 0; d < dimension; ++d) {
-      sum += metric.cartesianBasis[d * active + k] * cartesianGradient[d];
+    for (std::size_t r = 0; r < n; ++r) {
+      sum += metric.delocalised[r * active + k] * internalGradient[r];
     }
-    gradient[k] = sum / std::sqrt(metric.eigenvalues[k]);
+    gradient[k] = sum;
   }
   return gradient;
 }
@@ -1836,6 +1849,7 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
   const std::size_t n = primitives_.size();
   const std::size_t dimension = coordinates.size();
   report = BackTransformReport{};
+  report.nearCut = startMetric.nearCut;
   out.clear();
   outMetric = InternalMetric{};
   for (double value : coordinates) {
@@ -1921,18 +1935,19 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
   }
   const InternalMetric* frozen = &startMetric;
   InternalMetric fresh;
-  InternalMetric bestMetric;
   std::vector<double> firstOrder;
-  std::vector<double> bestPoint;
-  bool haveBest = false;
-  double bestResidual = std::numeric_limits<double>::max();
-  double bestRawResidual = 0.0;
   std::size_t freshCount = 0;
   std::size_t innerIterations = 0;
   std::size_t frozenCount = 0;
   bool havePreviousRho = false;
   double previousRho = 0.0;
   std::vector<double> residual = Difference(target, Values(current));
+  // The starting geometry is a fallback candidate from the outset: its
+  // metric is supplied, so its projected residual costs no fresh build.
+  std::vector<double> bestPoint = current;
+  InternalMetric bestMetric = startMetric;
+  double bestResidual = frozenStep(startMetric, residual).projectedNorm;
+  double bestRawResidual = rawNormOf(residual);
   for (;;) {
     const FrozenStep step = frozenStep(*frozen, residual);
     const bool rhoSmall = step.projectedNorm < kBackTransformTolerance;
@@ -1944,11 +1959,11 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
       if (metricStatus != Status::kOk) {
         return metricStatus;
       }
+      report.nearCut = report.nearCut || fresh.nearCut;
       const FrozenStep freshStep = frozenStep(fresh, residual);
       const double rhoTrue = freshStep.projectedNorm;
       const double rawNorm = rawNormOf(residual);
-      if (!haveBest || rhoTrue < bestResidual) {
-        haveBest = true;
+      if (rhoTrue < bestResidual) {
         bestResidual = rhoTrue;
         bestRawResidual = rawNorm;
         bestPoint = current;
@@ -2003,7 +2018,7 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
   report.refactors = freshCount > 0 ? freshCount - 1 : 0;
   report.rawResidual = bestRawResidual;
   report.projectedResidual = bestResidual;
-  if (haveBest && bestResidual < kFallbackResidualCeiling) {
+  if (bestResidual < kFallbackResidualCeiling) {
     report.fellBackToFirstOrder = false;
     out = std::move(bestPoint);
     outMetric = std::move(bestMetric);
@@ -2021,6 +2036,7 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
   if (firstStatus != Status::kOk) {
     return firstStatus;
   }
+  report.nearCut = report.nearCut || firstMetric.nearCut;
   report.iterations = freshCount + 1;
   report.refactors = report.iterations - 1;
   out = std::move(firstOrder);
