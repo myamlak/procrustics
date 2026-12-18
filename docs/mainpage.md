@@ -1,9 +1,8 @@
 # procrustics {#mainpage}
 
-A standalone C++23 library for molecular geometry optimisation and vibrational
-analysis: coordinates, minimisers, finite-difference surfaces,
-transition-state searches, thermochemistry and vibrational perturbation
-theory.
+A standalone C++23 library for molecular geometry optimisation: internal
+coordinates, restricted-step minimisation, Cartesian L-BFGS, constraints,
+first-order saddle searches and finite-difference surfaces.
 
 The library is independent of any electronic-structure program. It knows
 only the surface seam declared here: a caller supplies energies, gradients
@@ -12,9 +11,34 @@ every algorithm in the library works over that seam. A program that computes
 those quantities adapts itself in one thin class; the library never depends
 on it.
 
-Units and layout are fixed at every entry point: Cartesian coordinates in
-Bohr, energies in Hartree, atom-major ordering (entry 3*i + d is direction d
-of atom i), and the caller's atom order is never permuted.
+## What it provides
+
+- **Internal coordinates** — redundant primitive internal coordinates (bonds
+  from the covalent-radius rule plus auxiliary inter-fragment bonds, valence
+  angles with a smooth linear-bend pair above 175°, dihedrals), explicit bond
+  lists, translation-rotation internal coordinates (TRIC), the Wilson B matrix,
+  the metric, the back-transformation and analytic second derivatives.
+- **Geometry optimisation** — restricted-step rational function optimisation
+  (RFO) with BFGS updates in TRIC, redundant or Cartesian coordinates; named
+  convergence profiles; Lindh or unit model Hessians; an initial Cartesian
+  Hessian on the RFO paths; frozen atoms and distance, angle and dihedral
+  constraints on the RFO minima; Cartesian L-BFGS with frozen atoms masked, an
+  Armijo line search with cubic backtracking and an opt-in Lindh preconditioner;
+  and first-order transition-state searches.
+- **Finite-difference surfaces** — central differences of another surface's
+  gradients, marked `HessianSource::kFiniteDifference` and counted in
+  `InnerGradientCalls()`.
+
+Vibrational analysis (frequencies, thermochemistry and vibrational perturbation
+theory) and intrinsic reaction coordinate following are not part of this
+release.
+
+## Units and layout
+
+Cartesian coordinates are in Bohr, atom-major: entry 3*i + d is direction d
+of atom i, and the caller's atom order is never permuted. Energies are in
+Hartree, gradients in Hartree/Bohr, Hessians in Hartree/Bohr^2, distances in
+Bohr and angles in radians.
 
 ## Groups
 
@@ -22,11 +46,12 @@ of atom i), and the caller's atom order is never permuted.
 @brief Error-as-value status, request masks and the surface seam.
 
 @defgroup procrustics-coordinates Internal coordinates
-@brief Redundant primitive internal coordinates, the B matrix, the metric and
-the back-transformation.
+@brief Redundant and translation-rotation internal coordinates, the Wilson B
+matrix, the metric, the back-transformation and second derivatives.
 
 @defgroup procrustics-optimizer Geometry optimisation
-@brief The minimiser, its convergence profiles and its result records.
+@brief The RFO and L-BFGS optimisers, constraints, transition-state searches,
+finite-difference surfaces, convergence profiles and result records.
 
 ## Versioning
 

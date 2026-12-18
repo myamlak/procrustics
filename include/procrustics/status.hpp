@@ -32,9 +32,9 @@ enum class Status : std::uint8_t {
   /// used (SurfacePoint::converged is false at a geometry the optimiser
   /// needs). The message names the cause.
   kSurfaceFailed,
-  /// A request this build refuses by name: asking for a transition-state
-  /// search before that capability exists, or asking a surface for a
-  /// quantity it does not serve.
+  /// A request this build refuses by name: asking a surface for a quantity
+  /// it does not serve, or asking for an element, coordinate set or
+  /// operation this release does not support.
   kUnsupported,
 };
 

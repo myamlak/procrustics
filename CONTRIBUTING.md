@@ -6,12 +6,13 @@ this library is a numerical artifact whose numbers are its contract.
 
 ## What this project is
 
-A standalone C++23 library for molecular geometry optimisation and
-vibrational analysis. It knows only one thing about the program that uses it:
-the `procrustics::Surface` seam through which energies, gradients and Hessians
-arrive at Cartesian geometries. It has no dependencies beyond the standard
-library, and it deliberately does not know about basis sets, density matrices,
-wavefunctions or self-consistent fields.
+A standalone C++23 library for molecular geometry optimisation: internal
+coordinates, restricted-step and L-BFGS minimisation, constraints,
+transition-state searches and finite-difference surfaces. It knows only one
+thing about the program that uses it: the `procrustics::Surface` seam through
+which energies, gradients and Hessians arrive at Cartesian geometries. It has
+no dependencies beyond the standard library, and it deliberately does not know
+about basis sets, density matrices, wavefunctions or self-consistent fields.
 
 ## Ground rules
 
