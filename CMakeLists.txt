@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 # Standalone boundary: no dependencies beyond the standard library, no PCH,
 # no foreign targets, paths or types.
-project(procrustics VERSION 0.9.0 LANGUAGES CXX)
+project(procrustics VERSION 0.10.0 LANGUAGES CXX)
 
 if (CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(PROCRUSTICS_TOP_LEVEL ON)

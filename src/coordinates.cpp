@@ -812,6 +812,111 @@ std::vector<std::size_t> FragmentLabels(
   return labels;
 }
 
+/// Whether an existing primitive already serves a required one: a bond
+/// matches either atom order, an angle either end order about the same
+/// centre, a dihedral its reverse, a Cartesian component its direction and
+/// atom.
+bool ServesRequiredPrimitive(const Primitive& primitive, const RequiredPrimitive& required) {
+  const auto& have = primitive.atoms;
+  const auto& want = required.atoms;
+  switch (required.kind) {
+    case PrimitiveKind::kCartesian:
+      return primitive.kind == PrimitiveKind::kCartesian && have[0] == want[0] &&
+             have[1] == want[1];
+    case PrimitiveKind::kBond:
+      if (primitive.kind != PrimitiveKind::kBond &&
+          primitive.kind != PrimitiveKind::kInterFragmentBond) {
+        return false;
+      }
+      return (have[0] == want[0] && have[1] == want[1]) ||
+             (have[0] == want[1] && have[1] == want[0]);
+    case PrimitiveKind::kAngle:
+      if (primitive.kind != PrimitiveKind::kAngle || have[1] != want[1]) {
+        return false;
+      }
+      return (have[0] == want[0] && have[2] == want[2]) ||
+             (have[0] == want[2] && have[2] == want[0]);
+    case PrimitiveKind::kDihedral: {
+      if (primitive.kind != PrimitiveKind::kDihedral) {
+        return false;
+      }
+      bool forward = true;
+      bool reversed = true;
+      for (std::size_t i = 0; i < 4; ++i) {
+        forward = forward && have[i] == want[i];
+        reversed = reversed && have[i] == want[3 - i];
+      }
+      return forward || reversed;
+    }
+    default:
+      return false;
+  }
+}
+
+/// Appends the required primitives that no existing primitive serves, after
+/// checking each one's atoms and kind.
+Status AppendRequiredPrimitives(std::span<const RequiredPrimitive> required,
+                                std::size_t atomCount, std::vector<Primitive>& primitives,
+                                std::vector<std::vector<std::size_t>>& rigidAtoms,
+                                std::vector<std::vector<double>>& rotationReferences,
+                                std::string& message) {
+  for (const RequiredPrimitive& entry : required) {
+    std::size_t used = 0;
+    switch (entry.kind) {
+      case PrimitiveKind::kCartesian:
+        if (entry.atoms[0] >= 3 || entry.atoms[1] >= atomCount) {
+          message = "a required Cartesian primitive names an invalid atom or direction";
+          return Status::kInvalidArgument;
+        }
+        used = 2;
+        break;
+      case PrimitiveKind::kBond:
+        used = 2;
+        break;
+      case PrimitiveKind::kAngle:
+        used = 3;
+        break;
+      case PrimitiveKind::kDihedral:
+        used = 4;
+        break;
+      default:
+        message = "a required primitive has an unsupported kind";
+        return Status::kInvalidArgument;
+    }
+    if (entry.kind != PrimitiveKind::kCartesian) {
+      for (std::size_t i = 0; i < used; ++i) {
+        if (entry.atoms[i] >= atomCount) {
+          message = "a required primitive names an atom outside the geometry";
+          return Status::kInvalidArgument;
+        }
+        for (std::size_t j = i + 1; j < used; ++j) {
+          if (entry.atoms[i] == entry.atoms[j]) {
+            message = "a required primitive repeats an atom";
+            return Status::kInvalidArgument;
+          }
+        }
+      }
+    }
+    bool found = false;
+    for (const Primitive& primitive : primitives) {
+      if (ServesRequiredPrimitive(primitive, entry)) {
+        found = true;
+        break;
+      }
+    }
+    if (found) {
+      continue;
+    }
+    Primitive primitive;
+    primitive.kind = entry.kind;
+    primitive.atoms = entry.atoms;
+    primitives.push_back(primitive);
+    rigidAtoms.emplace_back();
+    rotationReferences.emplace_back();
+  }
+  return Status::kOk;
+}
+
 }  // namespace
 
 Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
@@ -827,8 +932,10 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
                                    InternalCoordinates& coordinatesOut, std::string& message) {
   message.clear();
   std::size_t atomCount = atomicNumbers.size();
-  if (atomCount == 0 && !options.bonds.empty() && coordinates.size() % 3 == 0) {
-    // A surface with no elements: the bond list carries the connectivity.
+  if (atomCount == 0 && (options.cartesian || !options.bonds.empty()) &&
+      coordinates.size() % 3 == 0) {
+    // A surface with no elements: the bond list or the Cartesian set carries
+    // the atom count.
     atomCount = coordinates.size() / 3;
   }
   if (atomCount == 0) {
@@ -840,7 +947,7 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
     return Status::kInvalidArgument;
   }
   std::vector<double> radii(atomCount, 0.0);
-  if (options.bonds.empty()) {
+  if (!options.cartesian && options.bonds.empty()) {
     // The radius table is needed only for the bonding rule; a caller's bond
     // list replaces it and works without elements.
     for (std::size_t i = 0; i < atomCount; ++i) {
@@ -859,6 +966,35 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
         return Status::kInvalidArgument;
       }
     }
+  }
+
+  if (options.cartesian) {
+    // The Cartesian primitive set: the three components of every atom, plus
+    // any required constraint primitives.
+    std::vector<Primitive> primitives;
+    primitives.reserve(3 * atomCount);
+    std::vector<std::vector<std::size_t>> rigidAtoms;
+    std::vector<std::vector<double>> rotationReferences;
+    for (std::size_t atom = 0; atom < atomCount; ++atom) {
+      for (std::size_t direction = 0; direction < 3; ++direction) {
+        Primitive primitive;
+        primitive.kind = PrimitiveKind::kCartesian;
+        primitive.atoms = {direction, atom, 0, 0};
+        primitives.push_back(primitive);
+        rigidAtoms.emplace_back();
+        rotationReferences.emplace_back();
+      }
+    }
+    const Status appended = AppendRequiredPrimitives(options.required, atomCount, primitives,
+                                                    rigidAtoms, rotationReferences, message);
+    if (appended != Status::kOk) {
+      return appended;
+    }
+    coordinatesOut.atomicNumbers_ = std::vector<int>(atomicNumbers.begin(), atomicNumbers.end());
+    coordinatesOut.primitives_ = std::move(primitives);
+    coordinatesOut.rigidAtoms_ = std::move(rigidAtoms);
+    coordinatesOut.rotationReferences_ = std::move(rotationReferences);
+    return Status::kOk;
   }
 
   // Bonds: the caller's list when supplied, the covalent-radius rule
@@ -1163,6 +1299,11 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
     }
   }
 
+  const Status appended = AppendRequiredPrimitives(options.required, atomCount, primitives,
+                                                  rigidAtoms, rotationReferences, message);
+  if (appended != Status::kOk) {
+    return appended;
+  }
   coordinatesOut.atomicNumbers_ = std::vector<int>(atomicNumbers.begin(), atomicNumbers.end());
   coordinatesOut.primitives_ = std::move(primitives);
   coordinatesOut.rigidAtoms_ = std::move(rigidAtoms);

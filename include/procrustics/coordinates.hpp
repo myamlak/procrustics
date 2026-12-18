@@ -71,6 +71,24 @@ struct Primitive {
   double weight = 1.0;
 };
 
+/// A primitive the coordinate set must contain.
+///
+/// The constrained optimiser passes its constrained coordinates here. A bond,
+/// angle or dihedral is matched to an existing primitive of the same value
+/// (the atom order reversed counts as the same) and reused; a Cartesian
+/// component (kCartesian, direction 0..2 in entry 0 and the atom in entry 1)
+/// is matched to an existing Cartesian primitive. A primitive with no match is
+/// appended to the set.
+/// \ingroup procrustics-coordinates
+struct RequiredPrimitive {
+  /// The kind to make sure the set has.
+  PrimitiveKind kind = PrimitiveKind::kBond;
+  /// The atoms, as a Primitive stores them: two for a bond, three for an
+  /// angle, four for a dihedral; for kCartesian the direction in entry 0 and
+  /// the atom in entry 1.
+  std::array<std::size_t, 4> atoms{};
+};
+
 /// What kind of primitive set to build, and the connectivity it uses.
 /// \ingroup procrustics-coordinates
 struct CoordinateOptions {
@@ -81,6 +99,14 @@ struct CoordinateOptions {
   /// An explicit bond list, as (atom, atom) pairs; empty means the
   /// covalent-radius rule.
   std::span<const std::array<std::uint32_t, 2>> bonds{};
+  /// True to build the Cartesian primitive set: the three Cartesian
+  /// components of every atom and nothing else. The constrained optimiser
+  /// uses it for Cartesian runs with constraints, appending the constraint
+  /// primitives through required. tric and bonds are then not read.
+  bool cartesian = false;
+  /// Primitives the set must contain in addition to its own; see
+  /// RequiredPrimitive.
+  std::span<const RequiredPrimitive> required{};
 };
 
 /// What one back-transformation did.

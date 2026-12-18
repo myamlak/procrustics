@@ -99,4 +99,11 @@ class SpcFwCluster final : public Surface {
 /// \returns 9 * molecules coordinates in Bohr.
 std::vector<double> SpcFwStart(std::size_t molecules, unsigned seed);
 
+/// A four-atom H-O-O-H chain, separable in internal coordinates: harmonic
+/// bonds and angles with a torsion whose minimum is at 110 degrees.
+ValenceForceField ChainForceField();
+
+/// A four-atom chain start geometry, in Bohr.
+std::vector<double> ChainStart();
+
 }  // namespace procrustics::testing
