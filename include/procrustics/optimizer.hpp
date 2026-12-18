@@ -162,7 +162,8 @@ enum class Reason : std::uint16_t {
   kConstraintDegenerate = 9, ///< A constraint is undefined at this geometry.
   kSymmetryInconsistent = 10, ///< The caller's operations and the geometry disagree.
   kNonInvariantInternals = 11, ///< Internal coordinates were asked for on a non-invariant surface.
-  kTransitionStateUnsupported = 12, ///< Not emitted by v1, which serves transition states.
+  kTransitionStateUnsupported = 12, ///< Reserved for numbering stability; never emitted
+                                    ///< (the transition-state search is served).
   kConstraintsUnsupported = 13, ///< Constraints were passed to a path that does not serve them.
   kInvalidInput = 14, ///< Sizes, atoms or options are inconsistent.
   kInvalidStart = 15, ///< The start point cannot support the search (no curvature to follow).
