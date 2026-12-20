@@ -25,9 +25,9 @@ struct RootFollowingOptions {
 /// The result of FollowRoot.
 ///
 /// The overlaps are absolute normalized overlaps
-/// |x_old^T S x_new| / sqrt((x_old^T S x_old)(x_new^T S x_new)), in [0, 1]
-/// for a symmetric positive-semidefinite metric S. They reduce to
-/// |<x_old|S|x_new>| when both vectors are normalized under S.
+/// |x_old^T S x_new| / sqrt((x_old^T S x_old)(x_new^T S x_new)), clamped to
+/// [0, 1] for round-off, for a symmetric positive-semidefinite metric S. They
+/// reduce to |<x_old|S|x_new>| when both vectors are normalized under S.
 /// \ingroup procrustics-root-following
 struct RootFollowingResult {
   Status status = Status::kOk; ///< The coarse class; StatusOf(reason) when a reason is set.
@@ -57,15 +57,18 @@ struct RootFollowingResult {
 ///
 /// The vectors are flat row-major arrays: previous has length N (the AO or
 /// other transition-vector dimension), candidates has shape {candidateCount,
-/// N} with candidate i starting at i*N. `overlapMetric` is the symmetric
-/// positive-semidefinite N x N metric S, row-major; an empty span means the
-/// identity. Every vector and the metric must be finite; the metric must be
-/// symmetric within 1e-8 of its largest magnitude; every vector must have a
-/// positive S-norm. A candidate is accepted when its overlap is at least
-/// options.overlapThreshold (default 0.5). When every overlap is below the
-/// threshold the root is lost: the call returns Status::kNotConverged with
-/// Reason::kRootLost, still filling overlaps and the best candidate's index and
-/// overlap for diagnosis. Ties keep the lowest candidate index.
+/// N} with candidate i starting at i*N. `overlapMetric` is the N x N metric S,
+/// row-major; an empty span means the identity. Positive semidefiniteness of S
+/// is the caller's precondition and is not tested; every vector and the metric
+/// must be finite, the metric must be symmetric within 1e-8 of its largest
+/// magnitude, and every vector must have a positive S-norm. Each vector and
+/// the metric are scaled by their largest magnitudes before contraction, so
+/// finite vectors at extreme scales do not overflow or underflow. A candidate
+/// is accepted when its overlap is at least options.overlapThreshold (default
+/// 0.5). When every overlap is below the threshold the root is lost: the call
+/// returns Status::kNotConverged with Reason::kRootLost, still filling overlaps
+/// and the best candidate's index and overlap for diagnosis. Ties keep the
+/// lowest candidate index.
 ///
 /// \param previous The transition vector at the previous geometry, length N.
 /// \param candidates The candidate transition vectors, row-major

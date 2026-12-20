@@ -243,11 +243,53 @@ TEST(RootFollowing, RefusesInconsistentInputs) {
                      options, "finite");
   ExpectInputFailure({1.0, 0.0}, {std::numeric_limits<double>::infinity(), 0.0}, 1, {},
                      options, "finite");
-  ExpectInputFailure({0.0, 0.0}, {1.0, 0.0}, 1, {}, options, "non-positive norm");
+  ExpectInputFailure({0.0, 0.0}, {1.0, 0.0}, 1, {}, options, "is zero");
   ExpectInputFailure({1.0, 0.0}, {1.0, 0.0, 0.0, 0.0}, 2, {}, options,
-                     "candidate 1 has non-positive norm");
+                     "candidate 1 is zero");
   ExpectInputFailure({1.0, 0.0}, {1.0, 0.0}, 1, {0.0, 0.0, 0.0, 0.0}, options,
-                     "non-positive norm");
+                     "non-positive S-norm");
+}
+
+TEST(RootFollowing, ExtremeScalesDoNotOverflowOrUnderflow) {
+  RootFollowingOptions options;
+  // Large and tiny vectors with the identity metric: old squaring overflowed
+  // 1e200^2 and underflowed 1e-200^2 to zero.
+  for (const double scale : {1e200, 1e-200}) {
+    const std::vector<double> previous = {scale, 0.0};
+    const std::vector<double> candidates = {scale, 0.0, 0.0, scale};
+    const RootFollowingResult result =
+        FollowRoot(previous, candidates, 2, {}, options);
+    ASSERT_EQ(result.status, Status::kOk) << result.message;
+    EXPECT_EQ(result.selected, 0U);
+    ExpectOverlap(result.overlap, 1.0);
+    ASSERT_EQ(result.overlaps.size(), 2U);
+    ExpectOverlap(result.overlaps[0], 1.0);
+    ExpectOverlap(result.overlaps[1], 0.0);
+  }
+
+  // Mixed scales: a 1e200 previous vector against 1e-200 candidates.
+  const std::vector<double> mixedPrevious = {1e200, 0.0};
+  const std::vector<double> mixedCandidates = {1e-200, 0.0, 0.0, 1e-200};
+  const RootFollowingResult mixed =
+      FollowRoot(mixedPrevious, mixedCandidates, 2, {}, options);
+  ASSERT_EQ(mixed.status, Status::kOk) << mixed.message;
+  EXPECT_EQ(mixed.selected, 0U);
+  ExpectOverlap(mixed.overlap, 1.0);
+
+  // A large metric with tiny previous and large candidates (and the reverse
+  // metric scale) still gives the 0.9 overlap from the normalized metric.
+  const std::vector<double> tinyPrevious = {2e-200, 0.0};
+  const std::vector<double> hugeCandidates = {0.0, 3e200, 0.0, 0.5e200};
+  for (const double metricScale : {1e200, 1e-200}) {
+    const std::vector<double> metric = {metricScale, 0.9 * metricScale,
+                                        0.9 * metricScale, metricScale};
+    const RootFollowingResult large =
+        FollowRoot(tinyPrevious, hugeCandidates, 2, metric, options);
+    ASSERT_EQ(large.status, Status::kOk) << large.message;
+    EXPECT_EQ(large.selected, 0U);
+    ExpectOverlap(large.overlap, 0.9);
+    ExpectOverlap(large.overlaps[1], 0.9);
+  }
 }
 
 }  // namespace
