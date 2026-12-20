@@ -1,100 +1,92 @@
 # procrustics {#mainpage}
 
-A standalone C++23 library for molecular geometry optimisation: internal
-coordinates, restricted-step minimisation, Cartesian L-BFGS, constraints,
-first-order saddle searches, finite-difference surfaces, harmonic analysis,
-thermochemistry, vibrational perturbation theory and excited-state root
-following.
+A standalone C++23 library for working with molecular potential-energy
+surfaces: geometry optimisation, transition-state searches, harmonic and
+anharmonic vibrational analysis, thermochemistry and excited-state root
+following. It does not run electronic structure itself: you adapt your energy,
+gradient and Hessian code to one small interface, `procrustics::Surface`, and
+the library works on top of it. There are no dependencies beyond the standard
+library, and no knowledge of basis sets, wavefunctions or SCF programs.
 
-The library is independent of any electronic-structure program. It knows
-only the surface seam declared here: a caller supplies energies, gradients
-and Hessians at Cartesian geometries through a `procrustics::Surface`, and
-every algorithm in the library works over that seam. A program that computes
-those quantities adapts itself in one thin class; the library never depends
-on it.
+## Getting started
 
-## What it provides
+Requirements: CMake 3.25 or newer and a C++23 compiler (MSVC, GCC or Clang).
 
-- **Internal coordinates** — redundant primitive internal coordinates (bonds
-  from the covalent-radius rule plus auxiliary inter-fragment bonds, valence
-  angles with a smooth linear-bend pair above 175°, dihedrals), explicit bond
-  lists, translation-rotation internal coordinates (TRIC), the Wilson B matrix,
-  the metric, the back-transformation and analytic second derivatives.
-- **Geometry optimisation** — restricted-step rational function optimisation
-  (RFO) with BFGS updates in TRIC, redundant or Cartesian coordinates; named
-  convergence profiles; Lindh or unit model Hessians; an initial Cartesian
-  Hessian on the RFO paths; frozen atoms and distance, angle and dihedral
-  constraints on the RFO minima; Cartesian L-BFGS with frozen atoms masked, an
-  Armijo line search with cubic backtracking and an opt-in Lindh preconditioner;
-  and first-order transition-state searches.
-- **Symmetry** — caller-supplied point-group operations checked for closure,
-  start symmetrisation, gradient and step projection, constraint and frozen
-  image checks, and the frame and correction record.
-- **Finite-difference surfaces** — central differences of another surface's
-  gradients, marked `HessianSource::kFiniteDifference` and counted in
-  `InnerGradientCalls()`.
-- **Harmonic analysis and anharmonic constants** — mass-weighted projection of
-  a Cartesian Hessian into frequencies, normal modes, principal moments and
-  rotational constants, and semi-numerical cubic and semi-diagonal quartic
-  force constants from surface Hessians along the normal modes.
-- **Thermochemistry** — RRHO partition functions for nonlinear, linear and
-  monatomic species with a symmetry number, electronic degeneracy, 1 bar
-  default pressure and optional quasi-RRHO vibrational entropy.
-- **VPT2 and GVPT2** — deperturbed second-order vibrational perturbation
-  theory with Coriolis coupling about the principal axes, Fermi resonance
-  detection and deperturbation, and variational polyad diagonalisation of Fermi
-  and Darling-Dennison resonances.
-- **Excited-state root following** — maximum normalized overlap tracking of a
-  transition vector across geometries under a caller-supplied metric, with a
-  named lost-root reason.
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
 
-Intrinsic reaction coordinate following is not part of this release.
+Install and consume with CMake:
 
-## Units and layout
+```sh
+cmake --install build --prefix <prefix>
+```
 
-Cartesian coordinates are in Bohr, atom-major: entry 3*i + d is direction d
-of atom i, and the caller's atom order is never permuted. Energies are in
-Hartree, gradients in Hartree/Bohr, Hessians in Hartree/Bohr^2, distances in
-Bohr and angles in radians.
+```cmake
+find_package(procrustics REQUIRED)
+target_link_libraries(myapp PRIVATE procrustics::procrustics)
+```
 
-## Migrating from 0.14.0
+The README has a full first-optimisation walkthrough and worked guide snippets;
+this page summarises the modules and the conventions they share.
 
-Version 0.15.0 adds `procrustics/root_following.hpp`, the new reason
-`Reason::kRootLost` and reason table version 4. See the README's migration
-section for details.
+## The Surface interface
 
-## Migrating from 0.13.0
+Implement `procrustics::Surface::Evaluate(coordinates, request, point, message)`.
+The geometry is 3N Cartesian coordinates in Bohr, atom-major. `request` is a
+mask of `Request::kEnergy`, `kGradient` and `kHessian`; fill `point.energy`,
+`point.gradient`, `point.hessian` and `point.fulfilled` for what you produced,
+set `point.converged`, and return a `Status`. A surface may keep a warm start
+between calls, so `Evaluate` is not `const`. The library never reorders atoms.
 
-Version 0.14.0 adds `procrustics/vpt2.hpp`, the `HarmonicData::principalAxes`
-and `CubicQuarticResult::quarticSemiDiagonal` fields, the reasons
-`Reason::kVpt2NotMinimum` and `Reason::kVpt2DegenerateModes`, and reason table
-version 3. See the README's migration section for details.
+```cpp
+procrustics::OptimizerOptions options;
+const procrustics::OptimizationResult result =
+    procrustics::Optimize(surface, start, atoms, options);
+if (result.status != procrustics::Status::kOk) {
+  // result.reason, result.message
+}
+```
 
-## Migrating from 0.12.0
+## Modules
 
-Version 0.13.0 adds `procrustics/harmonic.hpp` and
-`procrustics/thermochemistry.hpp`, the new reason `Reason::kThermoImaginaryMode`
-and reason table version 2. See the README's migration section for details.
+@ref procrustics-core — status, request masks and the `Surface` interface.
 
-## Migrating from 0.11.0
+@ref procrustics-coordinates — redundant and translation-rotation internal
+coordinates, the Wilson B matrix, the metric, the back-transformation and
+analytic second derivatives.
 
-Version 0.12.0 adds the symmetry seam: `SymmetryOperation`,
-`OptimizerOptions::symmetry` and `symmetryTolerance`, and the symmetry and
-frame record fields of `OptimizationResult`. See the README's migration
-section for the full list.
+@ref procrustics-optimizer — `Optimize`: RFO minimisation and transition-state
+searches in TRIC, redundant-internal or Cartesian coordinates, Cartesian
+L-BFGS, convergence profiles, constraints, symmetry projection, finite-
+difference Hessians and result records.
 
-## Migrating from 0.10.0
+@ref procrustics-vibrations — harmonic analysis, principal moments and
+rotational constants, semi-numerical cubic and quartic force constants, and
+VPT2/GVPT2.
 
-Version 0.11.0 removes `InternalMetric::generalisedInverse` (use
-`InternalCoordinates::ApplyGeneralisedInverse` for its action,
-`ToInternalGradient` for the internal gradient, or `ComputeMetric` from a
-Wilson B matrix), changes `BackTransformReport::iterations` to count fresh
-metric evaluations, inserts new public fields in `BackTransformReport` and
-`StepRecord`, and chooses the `C = B^T B` metric route automatically when the
-primitive count exceeds 3N. See the README's migration section for the full
-list.
+@ref procrustics-thermochemistry — RRHO partition functions, entropy,
+enthalpy, internal and Gibbs energies, heat capacities and optional quasi-RRHO
+vibrational entropy.
 
-## Groups
+@ref procrustics-root-following — maximum-overlap tracking of an excited-state
+transition vector across geometries, with a named lost-root reason.
+
+## Conventions
+
+Cartesian coordinates are in Bohr, atom-major: entry `3*i + d` is direction
+`d` of atom `i`. Energies are in Hartree, gradients in Hartree/Bohr, Hessians
+in Hartree/Bohr² (row-major), masses in u, distances in Bohr, angles in radians
+and frequencies in cm⁻¹.
+
+Errors are values: no function throws across the library boundary. Fallible
+calls return a `Status`, or a result struct that carries one, and write an
+explanation into the caller's message; result objects also carry a `Reason`,
+with a stable id from `ReasonId()`.
+
+## API groups
 
 @defgroup procrustics-core Core interface
 @brief Error-as-value status, request masks and the surface seam.
@@ -119,9 +111,9 @@ numbers and the optional quasi-RRHO vibrational entropy.
 @brief Maximum-overlap root tracking across geometries, with named lost-root
 reporting.
 
-## Versioning
+## Scope
 
-Semantic Versioning, with the version identifier in `CMakeLists.txt` and the
-`Doxyfile`, checked for agreement in CI. Within a major version the public
-signatures, units and conventions are stable; an incompatible change is a
-minor bump in 0.x with a migration note.
+The library covers coordinates, optimisation, finite-difference surfaces,
+harmonic analysis, semi-numerical cubic and quartic force constants, ideal-gas
+thermochemistry and VPT2/GVPT2 anharmonic corrections, and excited-state root
+following. Intrinsic reaction-coordinate following is not included.

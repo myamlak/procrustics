@@ -126,8 +126,7 @@ The project follows Semantic Versioning; the version identifier lives in
   layout, namespace), a changed unit or domain, or a change to the stability
   promise below.
 - **MINOR** — an incompatible change while the major version is 0, or
-  additive public API. A 0.x minor bump is the migration point: consumers
-  adapt, the release note says how.
+  additive public API.
 - **PATCH** — no intended public-API or numerical change.
 
 Within a minor version, public function signatures, units, and layout are

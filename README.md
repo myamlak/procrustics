@@ -1,82 +1,33 @@
 # procrustics
 
-A standalone C++23 library for molecular geometry optimisation: internal
-coordinates, restricted-step minimisation, Cartesian L-BFGS and first-order
-saddle searches. It knows only one thing about the program that uses it: the
-`procrustics::Surface` seam through which energies, gradients and Hessians
-arrive at Cartesian geometries. There are no dependencies beyond the standard
-library, and it deliberately does not know about basis sets, density matrices
-or wavefunctions.
+A standalone C++23 library for working with molecular potential-energy
+surfaces: geometry optimisation, transition-state searches, harmonic and
+anharmonic vibrational analysis, thermochemistry and excited-state root
+following. The library does not run electronic structure itself. You provide
+energies, gradients and Hessians through one small interface,
+`procrustics::Surface`, and every algorithm in the library works on top of it.
 
-- **Internal coordinates** — redundant primitive internals: bonds from the
-  covalent-radius rule plus auxiliary inter-fragment bonds, valence angles
-  with a smooth linear-bend pair above 175°, and dihedrals.
-  Translation-rotation internal coordinates (TRIC) add per-fragment rigid-body
-  coordinates on top of the valence primitives. The builder takes an explicit
-  bond list; the library exposes the Wilson B matrix, the metric, the
-  back-transformation and analytic second derivatives for the initial-Hessian
-  transform. The step coordinate system is `Coordinates::kTric` (the default),
-  `kRedundantInternal`, `kCartesian` or `kCartesianLbfgs`.
-- **Optimisation** — restricted-step rational function optimisation (RFO) with
-  BFGS updates in TRIC, redundant internal or Cartesian coordinates; named
-  convergence profiles (loose, default, tight, very tight or custom; tight is
-  the default); Lindh or unit model Hessians (Lindh is the default); and an
-  initial Cartesian Hessian on the RFO paths. Cartesian L-BFGS adds
-  Liu–Nocedal scaling, an Armijo line search with cubic backtracking, frozen
-  atoms masked from the step and an opt-in Lindh preconditioner. Minima and
-  first-order transition states (`Target::kTransitionState`) are both served;
-  a transition-state search follows a negative curvature from the start
-  Hessian, or from a finite-difference Hessian built from the surface's
-  gradients when none is supplied.
-- **Constraints** — frozen atoms and distance, angle and dihedral constraints
-  on the RFO minima. A dependent, infeasible or degenerate constraint set ends
-  the run with a named reason; the result carries the constraint forces. A
-  transition-state search refuses constraints, and L-BFGS serves frozen atoms
-  only.
-- **Symmetry** — caller-supplied point-group operations (a 3×3 rotation and an
-  atom permutation each, the identity included). The library checks closure and
-  the start geometry's invariance, projects gradients and Cartesian steps onto
-  the invariant subspace, checks that the operations map frozen atoms and
-  constraints onto themselves, and records the start displacement, the
-  Euclidean norm of the gradient asymmetry, step corrections, group order and
-  best-fit frame drift.
-- **Finite-difference surfaces** — `FiniteDifferenceSurface` wraps a surface
-  that answers energies and gradients and serves a Hessian by central
-  differences of its gradients (step `1e-3` Bohr by default), marked with
-  `HessianSource::kFiniteDifference` and counted in `InnerGradientCalls()`.
-- **Harmonic analysis and anharmonic force constants** — `ComputeHarmonicData`
-  mass-weights and projects a Cartesian Hessian, returning signed frequencies,
-  normal modes, principal moments and rotational constants for bent, linear
-  and monatomic species. `ComputeCubicQuarticForceConstants` differentiates
-  surface Hessians along the normal modes for the cubic tensor and the
-  semi-diagonal quartic force constants.
-- **Thermochemistry** — `ComputeThermochemistry` evaluates RRHO partition
-  functions for nonlinear, linear and monatomic species at 1 bar by default,
-  with a caller-supplied symmetry number and electronic degeneracy, returning
-  entropy, enthalpy, internal energy, Gibbs free energy and heat capacities.
-  The entropic quasi-RRHO treatment of low-frequency modes is optional, and an
-  imaginary mode is refused with a named reason.
-- **Vibrational perturbation theory** — `ComputeVpt2` evaluates second-order
-  vibrational perturbation theory (VPT2) from the harmonic data and cubic and
-  semi-diagonal quartic force constants: the anharmonicity matrix and constant
-  term, deperturbed fundamentals, overtones and binary combinations, and the
-  anharmonic zero-point energy, with equilibrium Coriolis coupling about the
-  principal axes. Fermi type 1 and type 2 resonances are tested with Martin's
-  window and K criterion and removed from the sums. Turning the variational
-  switch on diagonalises the detected Fermi and Darling-Dennison 1-1 and 2-2
-  resonances in polyads (GVPT2). Thresholds are recorded in the result,
-  linear-rotor Watson handling is explicit, and degenerate frequencies are
-  refused with a named reason.
-- **Excited-state root following** — `FollowRoot` tracks a state across
-  geometries by the maximum normalized absolute overlap of its transition
-  vector under a caller-supplied metric, selecting the candidate regardless of
-  energy order. It returns every overlap and the selected candidate, and
-  reports a lost root, whose best overlap is below the threshold, with a named
-  reason.
+There are no dependencies beyond the standard library, and no knowledge of
+basis sets, wavefunctions or SCF programs.
 
-**Full API documentation: <https://myamlak.github.io/procrustics/>**
+## What it offers
 
-## Quick start
+| Task | Header | Main entry points |
+| --- | --- | --- |
+| Internal coordinates and metrics | `procrustics/coordinates.hpp` | `InternalCoordinates`, `ComputeMetric` |
+| Geometry optimisation and saddle searches | `procrustics/optimizer.hpp` | `Optimize`, `OptimizerOptions` |
+| Constraints and point-group symmetry | `procrustics/optimizer.hpp` | `Constraint`, `SymmetryOperation` |
+| Hessians from gradient finite differences | `procrustics/finite_difference.hpp` | `FiniteDifferenceSurface` |
+| Harmonic analysis and force constants | `procrustics/harmonic.hpp` | `ComputeHarmonicData`, `ComputeCubicQuarticForceConstants` |
+| Ideal-gas thermochemistry (RRHO) | `procrustics/thermochemistry.hpp` | `ComputeThermochemistry` |
+| VPT2 and GVPT2 anharmonic corrections | `procrustics/vpt2.hpp` | `ComputeVpt2` |
+| Excited-state root following | `procrustics/root_following.hpp` | `FollowRoot` |
+
+Full API reference: <https://myamlak.github.io/procrustics/>.
+
+## Requirements and build
+
+You need CMake 3.25 or newer and a C++23 compiler (MSVC, GCC or Clang).
 
 ```sh
 git clone https://github.com/myamlak/procrustics.git
@@ -86,18 +37,35 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Requirements: CMake 3.25 or newer and a C++23 compiler (MSVC, GCC or Clang).
-The test suite fetches GoogleTest 1.17.0 through CMake's FetchContent, so the
-first configure needs network access. With Doxygen installed,
-`cmake --build build --target procrustics-docs` builds the API reference and
-fails on any warning. The long gates (the SPC/Fw water-cluster rows) are built
-with `-DPROCRUSTICS_LONG_TESTS=ON` and run in the nightly workflow.
+The test suite fetches GoogleTest 1.17.0 with CMake's FetchContent, so the
+first configure needs network access. The long SPC/Fw water-cluster gates are
+enabled with `-DPROCRUSTICS_LONG_TESTS=ON` and run nightly. With Doxygen
+installed, `cmake --build build --target procrustics-docs` builds the API
+reference and fails on any warning.
 
-## Using the library
+### Using it from CMake
 
-Implement the surface seam, then call `Optimize`. This example minimises a
-Morse diatomic; the surface answers energy and gradient, and the library
-supplies the coordinates, model Hessian and step control.
+Install the package and locate it with `find_package`:
+
+```sh
+cmake --install build --prefix <prefix>
+```
+
+```cmake
+find_package(procrustics REQUIRED)
+target_link_libraries(myapp PRIVATE procrustics::procrustics)
+```
+
+The target carries C++23 and its own include directory. The tree also works
+when vendored with `add_subdirectory` or FetchContent; tests are off by default
+in that case. `tools/consumer` is a complete worked example built against an
+installed prefix in CI.
+
+## Your first optimisation
+
+Implement the `Surface` interface and call `Optimize`. This example minimises
+a Morse diatomic; replace `MorseSurface` with an adapter around your own energy
+and gradient code for real chemistry.
 
 ```cpp
 #include "procrustics/optimizer.hpp"
@@ -173,111 +141,221 @@ It prints:
 ok: energy -0.5000000000 Eh, bond 1.3999999981 Bohr, 6 steps
 ```
 
-Coordinates are Cartesian in Bohr, atom-major (entry `3*i + d` is direction
-`d` of atom `i`), and the caller's atom order is never permuted. Energies are
-in Hartree, gradients in Hartree/Bohr, Hessians in Hartree/Bohr², distances
-in Bohr and angles in radians.
+## The `Surface` interface
 
-The result carries `status`, `reason`, `message`, the final `coordinates`,
-`energy` and `gradient`, `constraintForces`, the full `trajectory` of
-`StepRecord` entries, the directional test, `notes` counters and the
-`surfaceCalls` count. Every `Reason` has a stable id from `ReasonId()`.
+`procrustics::Surface` is the only thing the library knows about your
+program. Each call receives a Cartesian geometry in Bohr, a `Request` mask and
+a `SurfacePoint` to fill:
 
-## Consuming it from CMake
+- `point.energy` is always set on success, in Hartree.
+- `point.gradient` is filled when `Request::kGradient` was asked for and the
+  surface produced it, in Hartree/Bohr.
+- `point.hessian` is filled when `Request::kHessian` was asked for and the
+  surface produced it, in Hartree/Bohr², row-major.
+- `point.fulfilled` records what was actually produced; `point.converged`
+  must be true for the numbers to be used.
+- `message` carries the explanation for any non-`kOk` status.
 
-Install the package and use `find_package`:
+A surface may keep a warm start or cache between calls, so `Evaluate` is not
+`const`. Coordinates are atom-major: `coordinates[3*i + d]` is direction `d`
+of atom `i`, and the library never reorders your atoms.
 
-```sh
-cmake --install build --prefix <prefix>
+## Guides
+
+A typical calculation runs in stages: optimise a geometry, obtain a Hessian
+(analytic from your surface or built by `FiniteDifferenceSurface`), run
+harmonic analysis, then optionally thermochemistry or semi-numerical force
+constants and VPT2. Every entry point uses the same `Surface` and `Status`
+conventions described above.
+
+### Geometry optimisation
+
+`Optimize` returns an `OptimizationResult` containing the final geometry,
+energy, gradient, constraint forces, the full step trajectory and counters.
+
+```cpp
+procrustics::OptimizerOptions options;
+// Defaults: TRIC coordinates, minimisation, tight profile, Lindh model Hessian.
+const auto result = procrustics::Optimize(surface, start, atoms, options);
+if (result.status != procrustics::Status::kOk) {
+  // result.reason is the named failure; ReasonId(result.reason) is its stable id.
+  std::printf("%s: %s\n", procrustics::ReasonId(result.reason),
+              result.message.c_str());
+}
 ```
 
-```cmake
-find_package(procrustics REQUIRED)
-target_link_libraries(myapp PRIVATE procrustics::procrustics)
+Useful choices in `OptimizerOptions`:
+
+- `coordinates`: `kTric` (default), `kRedundantInternal`, `kCartesian`, or
+  `kCartesianLbfgs` for Cartesian L-BFGS.
+- `profile`: `kLoose`, `kDefault`, `kTight` (default), `kVeryTight`, or
+  `kCustom` with `custom` criteria filled in.
+- `modelHessian`: `kLindh` (default) or `kUnit`; or supply an analytic
+  `initialHessian`.
+- `target = Target::kTransitionState` for a first-order saddle search. A
+  transition-state search follows a negative mode from `initialHessian`, or
+  builds a finite-difference Hessian from the surface's gradients if none is
+  supplied.
+
+### Constraints and symmetry
+
+Constraints are available on the RFO minimisation paths
+(`ConstraintKind::kFrozenAtom`, `kDistance`, `kAngle`, `kDihedral`):
+
+```cpp
+procrustics::Constraint bond;
+bond.kind = procrustics::ConstraintKind::kDistance;
+bond.atoms = {0, 1, 0, 0};
+bond.target = 1.4;  // Bohr
+options.constraints.push_back(bond);
 ```
 
-The target requires C++23 and carries its own include directory. The tree also
-works when vendored with `add_subdirectory` or FetchContent; the test suite is
-off by default in that case. `tools/consumer` is a worked example, built
-against an installed prefix in CI.
+Frozen atoms and geometric constraints are supported on RFO minimisations;
+Cartesian L-BFGS supports frozen atoms only, and transition-state searches
+refuse constraints. Symmetry operations go in `options.symmetry`
+(`SymmetryOperation{rotation, permutation}`, where `rotation` is a row-major
+3x3 matrix and `permutation` the atom map); the library checks closure
+and invariance, projects gradients and steps, and records the result.
 
-## Current scope
+### Finite-difference Hessians
 
-This release covers coordinates, optimisation, finite-difference surfaces,
+Wrap any surface that answers gradients in `FiniteDifferenceSurface` to get
+central-difference Hessians:
+
+```cpp
+procrustics::FiniteDifferenceSurface fd(surface);  // default step 1e-3 Bohr
+procrustics::SurfacePoint point;
+std::string message;
+const auto status = fd.Evaluate(
+    coordinates,
+    procrustics::Request::kEnergy | procrustics::Request::kGradient |
+        procrustics::Request::kHessian,
+    point, message);
+```
+
+A Hessian costs one centre evaluation plus two gradient evaluations per
+Cartesian coordinate; `fd.InnerGradientCalls()` counts the inner surface's
+gradient-producing evaluations (one per passed-through gradient request, one
+centre plus 2x3N per Hessian). The Hessian is marked `HessianSource::kFiniteDifference`.
+
+### Harmonic analysis and thermochemistry
+
+`ComputeHarmonicData` takes a Cartesian Hessian and atomic masses (in u) and
+returns frequencies, normal modes, principal moments and rotational
+constants:
+
+```cpp
+procrustics::HarmonicData harmonic;
+std::string message;
+if (procrustics::ComputeHarmonicData(coordinates, masses, point.hessian,
+                                     harmonic, message) !=
+    procrustics::Status::kOk) {
+  std::printf("harmonic analysis failed: %s\n", message.c_str());
+}
+
+procrustics::ThermochemistryOptions thermoOptions;
+thermoOptions.temperature = 298.15;  // K; pressure defaults to 1 bar
+const procrustics::ThermochemistryResult thermo =
+    procrustics::ComputeThermochemistry(harmonic, point.energy, thermoOptions);
+if (thermo.status == procrustics::Status::kOk) {
+  std::printf("G = %.10f Eh, S = %.4f J/(mol K)\n",
+              thermo.gibbsFreeEnergy, thermo.entropy);
+}
+```
+
+`thermoOptions` also carries `symmetryNumber`, `electronicDegeneracy` and the
+optional `quasiRrho` entropy treatment. An imaginary mode is refused with
+`Reason::kThermoImaginaryMode`.
+
+### Anharmonic constants, VPT2 and GVPT2
+
+Second-order vibrational perturbation theory (VPT2) corrects harmonic
+frequencies for anharmonicity; GVPT2 treats near-resonant states
+variationally. The cubic and semi-diagonal quartic force constants come from
+Hessians at small displacements along the normal modes:
+
+```cpp
+procrustics::CubicQuarticOptions fcOptions;
+procrustics::CubicQuarticResult forceConstants;
+if (procrustics::ComputeCubicQuarticForceConstants(
+        fd, coordinates, harmonic, fcOptions, forceConstants, message) !=
+    procrustics::Status::kOk) {
+  std::printf("force constants failed: %s\n", message.c_str());
+}
+
+procrustics::Vpt2Options vpt2Options;
+vpt2Options.variational = true;  // GVPT2; false gives deperturbed VPT2
+const procrustics::Vpt2Result vpt2 =
+    procrustics::ComputeVpt2(harmonic, forceConstants, vpt2Options);
+```
+
+`vpt2.fundamentals`, `vpt2.overtones`, `vpt2.combinations` and
+`vpt2.resonances` carry the final values and detected resonances. Degenerate
+frequencies are refused with `Reason::kVpt2DegenerateModes`; any imaginary or
+non-positive harmonic frequency is refused with `Reason::kVpt2NotMinimum`.
+
+### Excited-state root following
+
+`FollowRoot` selects the candidate transition vector with the largest
+normalised absolute overlap with the previous vector, independent of energy
+order:
+
+```cpp
+const std::vector<double> previous = {/* N components */};
+const std::vector<double> candidates = {/* 2 * N components, row-major */};
+const std::size_t candidateCount = 2;
+const procrustics::RootFollowingResult followed =
+    procrustics::FollowRoot(previous, candidates, candidateCount, /*metric*/ {});
+if (followed.status == procrustics::Status::kNotConverged &&
+    followed.reason == procrustics::Reason::kRootLost) {
+  // followed.overlaps and followed.selected describe the best candidate.
+}
+```
+
+An empty metric means the identity; pass a symmetric row-major N×N metric to
+use transition-vector weights. The default overlap threshold is 0.5 and can be
+changed in `RootFollowingOptions::overlapThreshold`.
+
+### Internal coordinates directly
+
+Most users only choose `Coordinates` in `OptimizerOptions`. If you need the
+coordinate layer itself, `procrustics/coordinates.hpp` exposes
+`InternalCoordinates` (redundant or translation-rotation internal coordinates)
+and `ComputeMetric`, including the Wilson B matrix, the metric, the
+back-transformation and analytic second derivatives.
+
+## Units and conventions
+
+| Quantity | Unit |
+| --- | --- |
+| Cartesian coordinates | Bohr, atom-major (`3*i + d`) |
+| Energy | Hartree |
+| Gradient | Hartree/Bohr |
+| Hessian | Hartree/Bohr², row-major |
+| Masses | u |
+| Distances | Bohr |
+| Angles | radians |
+| Frequencies | cm⁻¹ (signed; negative means imaginary) |
+
+## Errors and results
+
+The library never throws across its boundary. Fallible calls return a
+`procrustics::Status` (`kOk`, `kInvalidArgument`, `kNotConverged`,
+`kSurfaceFailed`, `kUnsupported`), or a result struct that carries one, and
+write a human-readable explanation into `message`. Optimiser, thermochemistry, VPT2 and root-following results also
+carry a `Reason`; `ReasonId(reason)` returns its stable id and
+`StatusOf(reason)` its status class.
+
+## Scope
+
+The library covers coordinates, optimisation, finite-difference surfaces,
 harmonic analysis, semi-numerical cubic and quartic force constants, RRHO
-thermochemistry, vibrational perturbation theory (VPT2 and GVPT2) and
-excited-state root following. Intrinsic reaction coordinate following is not
-part of this release.
+thermochemistry, VPT2/GVPT2 and excited-state root following. Intrinsic
+reaction-coordinate following is not included.
 
-## Migrating from 0.14.0
+## Contributing and licence
 
-Version 0.15.0 adds `procrustics/root_following.hpp` (`FollowRoot`,
-`RootFollowingOptions`, `RootFollowingResult`) and appends `Reason::kRootLost`
-(value 20, id `procrustics.v1.root.lost`, status `kNotConverged`), so
-`kReasonTableVersion` becomes 4. Existing enum values and signatures are
-unchanged.
-
-## Migrating from 0.13.0
-
-Version 0.14.0 adds `procrustics/vpt2.hpp`: `ComputeVpt2`, `Vpt2Options`,
-`Vpt2Result`, `Vpt2Resonance` and `Vpt2ResonanceKind`. `HarmonicData` gains
-`principalAxes`, the orthonormal principal-axis rows (inserted before
-`rotationalConstants`), and `CubicQuarticResult` gains `quarticSemiDiagonal`,
-the full semi-diagonal quartic tensor Phi_a b c c (appended; `ComputeVpt2`
-requires it). Two reasons are appended to `Reason`: `kVpt2NotMinimum` (value
-18, id `procrustics.v1.vpt2.not-minimum`, status `kInvalidArgument`) and
-`kVpt2DegenerateModes` (value 19, id `procrustics.v1.vpt2.degenerate-modes`,
-status `kUnsupported`); `kReasonTableVersion` becomes 3. Existing enum values
-and signatures are unchanged, but positional aggregate initialisation of
-`HarmonicData` or `CubicQuarticResult` needs updating.
-
-## Migrating from 0.12.0
-
-Version 0.13.0 adds two headers, `procrustics/harmonic.hpp` and
-`procrustics/thermochemistry.hpp`. A new reason is appended to `Reason` as
-`kThermoImaginaryMode` (value 17, id `procrustics.v1.thermo.imaginary-mode`,
-status `kInvalidArgument`), and `kReasonTableVersion` becomes 2. Existing
-enum values and signatures are unchanged.
-
-## Migrating from 0.11.0
-
-Version 0.12.0 adds the symmetry seam: `SymmetryOperation`,
-`OptimizerOptions::symmetry` and `OptimizerOptions::symmetryTolerance`, and the
-result fields `symmetryStartDisplacement`, `symmetryStartGradientAsymmetry`,
-`symmetryMaxStepCorrection`, `symmetryGroupOrder`, `symmetryClosed`,
-`finalRotationAngle` and `finalTranslation`. New fields are inserted mid-struct
-in `OptimizerOptions`, so positional aggregate initialisation needs updating.
-
-## Migrating from 0.10.0
-
-Version 0.11.0 reworks the internal-coordinate metric algebra and makes these
-incompatible changes:
-
-- `InternalMetric::generalisedInverse` is removed; the generalised inverse is
-  never stored. Use `InternalCoordinates::ApplyGeneralisedInverse` for its
-  action, `ToInternalGradient` for `G^- B g`, or `ComputeMetric` to build the
-  metric quantities from a Wilson B matrix.
-- `BackTransformReport::iterations` now counts fresh metric evaluations, not
-  loop iterations; `innerIterations`, `refactors` and `nearCut` are added.
-- New public fields are inserted mid-struct in `BackTransformReport` and
-  `StepRecord`; positional aggregate initialisation needs updating.
-- Metrics choose the `C = B^T B` route automatically when the primitive count
-  exceeds 3N, with the `G = B B^T` route otherwise; `MetricRoute` selects or
-  reports the route, and `InternalMetric::nearCut` and
-  `StepRecord::metricNearCut` flag a near-cut rank.
-- `ToDelocalisedGradient`, the seven-argument `BackTransform` returning the
-  trial metric, `ReferenceGeneration`, and the optimizer step fields
-  `backTransformInnerIterations`, `backTransformRefactors`, `metricBuilds`,
-  `metricRoute`, `metricNearCut` and `algebraSeconds` are added.
-
-## Contributing
-
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the ground rules (errors as
-values, implement from the published algorithm, state the evidence, do not
-weaken a gate) and the style rules.
-
-## Licence
-
-BSD-3-Clause — see [`LICENSE`](LICENSE). The rotation oracle tables in the
-test suite are generated with geomeTRIC — see
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the build, style and test rules.
+BSD-3-Clause — see [`LICENSE`](LICENSE). The rotation oracle tables in the test
+suite are generated with geomeTRIC — see
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
