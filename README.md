@@ -148,10 +148,10 @@ program. Each call receives a Cartesian geometry in Bohr, a `Request` mask and
 a `SurfacePoint` to fill:
 
 - `point.energy` is always set on success, in Hartree.
-- `point.gradient` is filled when `Request::kGradient` was asked for, in
-  Hartree/Bohr.
-- `point.hessian` is filled when `Request::kHessian` was asked for, in
-  Hartree/Bohr², row-major.
+- `point.gradient` is filled when `Request::kGradient` was asked for and the
+  surface produced it, in Hartree/Bohr.
+- `point.hessian` is filled when `Request::kHessian` was asked for and the
+  surface produced it, in Hartree/Bohr², row-major.
 - `point.fulfilled` records what was actually produced; `point.converged`
   must be true for the numbers to be used.
 - `message` carries the explanation for any non-`kOk` status.
@@ -176,7 +176,6 @@ energy, gradient, constraint forces, the full step trajectory and counters.
 ```cpp
 procrustics::OptimizerOptions options;
 // Defaults: TRIC coordinates, minimisation, tight profile, Lindh model Hessian.
-options.profile = procrustics::Profile::kDefault;
 const auto result = procrustics::Optimize(surface, start, atoms, options);
 if (result.status != procrustics::Status::kOk) {
   // result.reason is the named failure; ReasonId(result.reason) is its stable id.
@@ -214,7 +213,8 @@ options.constraints.push_back(bond);
 Frozen atoms and geometric constraints are supported on RFO minimisations;
 Cartesian L-BFGS supports frozen atoms only, and transition-state searches
 refuse constraints. Symmetry operations go in `options.symmetry`
-(`SymmetryOperation{c.row-major 3x3, permutation}`); the library checks closure
+(`SymmetryOperation{rotation, permutation}`, where `rotation` is a row-major
+3x3 matrix and `permutation` the atom map); the library checks closure
 and invariance, projects gradients and steps, and records the result.
 
 ### Finite-difference Hessians
@@ -234,8 +234,9 @@ const auto status = fd.Evaluate(
 ```
 
 A Hessian costs one centre evaluation plus two gradient evaluations per
-Cartesian coordinate; `fd.InnerGradientCalls()` counts the calls made on the
-inner surface. The Hessian is marked `HessianSource::kFiniteDifference`.
+Cartesian coordinate; `fd.InnerGradientCalls()` counts the inner surface's
+gradient-producing evaluations (one per passed-through gradient request, one
+centre plus 2x3N per Hessian). The Hessian is marked `HessianSource::kFiniteDifference`.
 
 ### Harmonic analysis and thermochemistry
 
@@ -290,8 +291,8 @@ const procrustics::Vpt2Result vpt2 =
 
 `vpt2.fundamentals`, `vpt2.overtones`, `vpt2.combinations` and
 `vpt2.resonances` carry the final values and detected resonances. Degenerate
-frequencies are refused with `Reason::kVpt2DegenerateModes`; a non-minimum
-geometry with `Reason::kVpt2NotMinimum`.
+frequencies are refused with `Reason::kVpt2DegenerateModes`; any imaginary or
+non-positive harmonic frequency is refused with `Reason::kVpt2NotMinimum`.
 
 ### Excited-state root following
 
@@ -340,8 +341,8 @@ back-transformation and analytic second derivatives.
 
 The library never throws across its boundary. Fallible calls return a
 `procrustics::Status` (`kOk`, `kInvalidArgument`, `kNotConverged`,
-`kSurfaceFailed`, `kUnsupported`) and write a human-readable explanation into
-`message`. Optimiser, thermochemistry, VPT2 and root-following results also
+`kSurfaceFailed`, `kUnsupported`), or a result struct that carries one, and
+write a human-readable explanation into `message`. Optimiser, thermochemistry, VPT2 and root-following results also
 carry a `Reason`; `ReasonId(reason)` returns its stable id and
 `StatusOf(reason)` its status class.
 

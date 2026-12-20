@@ -64,8 +64,8 @@ L-BFGS, convergence profiles, constraints, symmetry projection, finite-
 difference Hessians and result records.
 
 @ref procrustics-vibrations — harmonic analysis, principal moments and
-rotational constants, semi-numerical cubic and quartic force constants,
-thermochemistry and VPT2/GVPT2.
+rotational constants, semi-numerical cubic and quartic force constants, and
+VPT2/GVPT2.
 
 @ref procrustics-thermochemistry — RRHO partition functions, entropy,
 enthalpy, internal and Gibbs energies, heat capacities and optional quasi-RRHO
@@ -82,8 +82,34 @@ in Hartree/Bohr² (row-major), masses in u, distances in Bohr, angles in radians
 and frequencies in cm⁻¹.
 
 Errors are values: no function throws across the library boundary. Fallible
-calls return a `Status` and write an explanation into the caller's message;
-result objects also carry a `Reason`, with a stable id from `ReasonId()`.
+calls return a `Status`, or a result struct that carries one, and write an
+explanation into the caller's message; result objects also carry a `Reason`,
+with a stable id from `ReasonId()`.
+
+## API groups
+
+@defgroup procrustics-core Core interface
+@brief Error-as-value status, request masks and the surface seam.
+
+@defgroup procrustics-coordinates Internal coordinates
+@brief Redundant and translation-rotation internal coordinates, the Wilson B
+matrix, the metric, the back-transformation and second derivatives.
+
+@defgroup procrustics-optimizer Geometry optimisation
+@brief The RFO and L-BFGS optimisers, constraints, transition-state searches,
+finite-difference surfaces, convergence profiles and result records.
+
+@defgroup procrustics-vibrations Harmonic analysis and force constants
+@brief Mass-weighted normal modes, frequencies, rotational constants,
+semi-numerical cubic and quartic force constants, VPT2 and GVPT2.
+
+@defgroup procrustics-thermochemistry Thermochemistry
+@brief RRHO partition functions, standard thermodynamic functions, symmetry
+numbers and the optional quasi-RRHO vibrational entropy.
+
+@defgroup procrustics-root-following Excited-state root following
+@brief Maximum-overlap root tracking across geometries, with named lost-root
+reporting.
 
 ## Scope
 
