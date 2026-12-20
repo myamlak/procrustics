@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <sstream>
 #include <span>
@@ -302,12 +303,46 @@ class NormalPolynomialSurface final : public Surface {
     _hasSemiQuartic = true;
   }
 
+  /// Sets the full semi-diagonal quartic tensor Phi_a b c c, row-major
+  /// {M, M, M}, symmetric in a and b, in mass-weighted normal coordinates.
+  void SetQuarticSemiDiagonalTensor(const std::vector<double>& tensor) {
+    _semiTensor = tensor;
+    _hasSemiTensor = true;
+  }
+
  private:
   double quarticEntry(std::size_t i, std::size_t j, std::size_t k, std::size_t l) const {
+    const std::size_t m = _modeCount;
+    if (_hasSemiTensor) {
+      const std::array<std::size_t, 4> indices = {i, j, k, l};
+      for (std::size_t candidate = 0; candidate < 4; ++candidate) {
+        const std::size_t repeated = indices[candidate];
+        std::size_t count = 0;
+        for (std::size_t value : indices) {
+          if (value == repeated) {
+            ++count;
+          }
+        }
+        if (count < 2) {
+          continue;
+        }
+        std::array<std::size_t, 2> remaining{};
+        std::size_t seen = 0;
+        std::size_t skipped = 0;
+        for (std::size_t value : indices) {
+          if (value == repeated && skipped < 2) {
+            ++skipped;
+            continue;
+          }
+          remaining[seen++] = value;
+        }
+        return _semiTensor[(remaining[0] * m + remaining[1]) * m + repeated];
+      }
+      return 0.0;
+    }
     if (!_hasSemiQuartic) {
       return 0.0;
     }
-    const std::size_t m = _modeCount;
     std::array<std::size_t, 4> indices = {i, j, k, l};
     std::sort(indices.begin(), indices.end());
     if (indices[0] == indices[1] && indices[2] == indices[3]) {
@@ -325,7 +360,9 @@ class NormalPolynomialSurface final : public Surface {
   std::vector<double> _cubic;
   std::vector<double> _gradientVectors;
   std::vector<double> _semiQuartic;
+  std::vector<double> _semiTensor;
   bool _hasSemiQuartic = false;
+  bool _hasSemiTensor = false;
 };
 
 std::array<double, 9> BentGeometry() {
@@ -388,6 +425,19 @@ TEST(HarmonicAnalysis, DiatomicLinearModeMatchesMassWeightedEigenvalue) {
   ExpectRelative(data.rotationalConstants[0],
                  kWavenumbersPerHartree / (2.0 * reducedMass * bondLength * bondLength), 1e-12);
   EXPECT_DOUBLE_EQ(data.rotationalConstants[2], 0.0);
+  for (std::size_t a = 0; a < 3; ++a) {
+    for (std::size_t b = 0; b < 3; ++b) {
+      double dot = 0.0;
+      for (std::size_t r = 0; r < 3; ++r) {
+        dot += data.principalAxes[a][r] * data.principalAxes[b][r];
+      }
+      EXPECT_NEAR(dot, a == b ? 1.0 : 0.0, 1e-12);
+    }
+  }
+  // The zero moment about the molecular axis is the z axis here.
+  EXPECT_NEAR(std::abs(data.principalAxes[2][2]), 1.0, 1e-12);
+  EXPECT_NEAR(data.principalAxes[2][0], 0.0, 1e-12);
+  EXPECT_NEAR(data.principalAxes[2][1], 0.0, 1e-12);
   ExpectOrthonormalProduct(data);
   EXPECT_NEAR(data.normalModes[0], 0.0, 1e-14);
   EXPECT_NEAR(data.normalModes[1], 0.0, 1e-14);
@@ -840,6 +890,7 @@ TEST(CubicQuarticForceConstants, MorseStepLadderConvergesToTheAnalyticForceConst
     ASSERT_EQ(result.modeCount, m);
     ASSERT_EQ(result.cubic.size(), m * m * m);
     ASSERT_EQ(result.quartic.size(), m * m);
+    ASSERT_EQ(result.quarticSemiDiagonal.size(), m * m * m);
     EXPECT_EQ(result.hessianCalls, 2 * m);
     EXPECT_EQ(surface.Calls(), 2 * m * (index + 1));
     double worstCubic = 0.0;
@@ -854,6 +905,17 @@ TEST(CubicQuarticForceConstants, MorseStepLadderConvergesToTheAnalyticForceConst
             worstCubic = std::max(worstCubic, error / std::abs(expected));
           } else {
             EXPECT_LE(error, 1e-12) << "off-diagonal cubic " << a << "," << b << "," << c;
+          }
+          const double expectedSemiDiagonal =
+              (a == b && b == c) ? analyticQuartic[a] : 0.0;
+          const double semiDiagonalError = std::abs(
+              result.quarticSemiDiagonal[(a * m + b) * m + c] - expectedSemiDiagonal);
+          if (expectedSemiDiagonal != 0.0) {
+            worstQuartic = std::max(worstQuartic,
+                                    semiDiagonalError / std::abs(expectedSemiDiagonal));
+          } else {
+            EXPECT_LE(semiDiagonalError, 1e-12)
+                << "semi-diagonal quartic " << a << "," << b << "," << c;
           }
         }
         const double expectedQuartic = a == b ? analyticQuartic[a] : 0.0;
@@ -875,6 +937,156 @@ TEST(CubicQuarticForceConstants, MorseStepLadderConvergesToTheAnalyticForceConst
   }
   EXPECT_GT(cubicErrors[0] / std::max(cubicErrors[1], 1e-16), 2.5);
   EXPECT_GT(quarticErrors[0] / std::max(quarticErrors[1], 1e-16), 2.5);
+}
+
+TEST(HarmonicAnalysis, BentPrincipalAxesDiagonaliseTheInertiaTensor) {
+  const std::array<double, 3> massesU = {16.0, 1.0, 1.0};
+  const std::array<double, 3> massesElectron = {
+      16.0 * kAtomicMassUnitToElectronMass,
+      kAtomicMassUnitToElectronMass,
+      kAtomicMassUnitToElectronMass};
+  const testing::SeparableMorseSurface surface(
+      massesElectron, BentGeometry(), std::array<double, 3>{0.2, 0.15, 0.1},
+      std::array<double, 3>{0.9, 1.1, 1.3});
+  const std::array<double, 9> reference = surface.ReferenceGeometry();
+  const std::vector<double> coordinates(reference.begin(), reference.end());
+  const std::vector<double> masses(massesU.begin(), massesU.end());
+  const testing::OraclePoint point = surface.Evaluate(coordinates);
+  HarmonicData data;
+  std::string message;
+  ASSERT_EQ(ComputeHarmonicData(coordinates, masses, point.hessian, data, message), Status::kOk)
+      << message;
+  ASSERT_EQ(data.atomCount, 3U);
+  EXPECT_FALSE(data.linear);
+
+  // The inertia tensor about the centre of mass, electron-mass Bohr^2.
+  std::array<double, 3> centreOfMass{};
+  double totalMass = 0.0;
+  for (std::size_t atom = 0; atom < 3; ++atom) {
+    totalMass += massesElectron[atom];
+    for (std::size_t d = 0; d < 3; ++d) {
+      centreOfMass[d] += massesElectron[atom] * coordinates[3 * atom + d];
+    }
+  }
+  for (double& value : centreOfMass) {
+    value /= totalMass;
+  }
+  double inertia[3][3] = {};
+  for (std::size_t atom = 0; atom < 3; ++atom) {
+    const std::array<double, 3> relative = {
+        coordinates[3 * atom] - centreOfMass[0],
+        coordinates[3 * atom + 1] - centreOfMass[1],
+        coordinates[3 * atom + 2] - centreOfMass[2]};
+    const double radiusSquared =
+        relative[0] * relative[0] + relative[1] * relative[1] + relative[2] * relative[2];
+    for (std::size_t a = 0; a < 3; ++a) {
+      for (std::size_t b = 0; b < 3; ++b) {
+        inertia[a][b] += massesElectron[atom] *
+                         ((a == b ? radiusSquared : 0.0) - relative[a] * relative[b]);
+      }
+    }
+  }
+  EXPECT_GE(data.principalMoments[0], data.principalMoments[1]);
+  EXPECT_GE(data.principalMoments[1], data.principalMoments[2]);
+  for (std::size_t a = 0; a < 3; ++a) {
+    for (std::size_t b = 0; b < 3; ++b) {
+      double dot = 0.0;
+      for (std::size_t r = 0; r < 3; ++r) {
+        dot += data.principalAxes[a][r] * data.principalAxes[b][r];
+      }
+      EXPECT_NEAR(dot, a == b ? 1.0 : 0.0, 1e-12);
+    }
+    std::array<double, 3> product{};
+    for (std::size_t row = 0; row < 3; ++row) {
+      for (std::size_t column = 0; column < 3; ++column) {
+        product[row] += inertia[row][column] * data.principalAxes[a][column];
+      }
+    }
+    for (std::size_t r = 0; r < 3; ++r) {
+      EXPECT_NEAR(product[r], data.principalMoments[a] * data.principalAxes[a][r],
+                  1e-10 * data.principalMoments[0]);
+    }
+    ExpectRelative(data.rotationalConstants[a],
+                   kWavenumbersPerHartree / (2.0 * data.principalMoments[a]), 1e-12);
+  }
+}
+
+TEST(CubicQuarticForceConstants, SemiDiagonalQuarticTensorIsRecovered) {
+  const std::array<double, 3> massesU = {16.0, 1.0, 1.0};
+  const std::array<double, 3> massesElectron = {
+      16.0 * kAtomicMassUnitToElectronMass,
+      kAtomicMassUnitToElectronMass,
+      kAtomicMassUnitToElectronMass};
+  const testing::SeparableMorseSurface referenceSurface(
+      massesElectron, BentGeometry(), std::array<double, 3>{0.05, 0.04, 0.03},
+      std::array<double, 3>{0.05, 0.04, 0.03});
+  const std::array<double, 9>& reference = referenceSurface.ReferenceGeometry();
+  const std::vector<double> coordinates(reference.begin(), reference.end());
+  const std::vector<double> masses(massesU.begin(), massesU.end());
+  const testing::OraclePoint point = referenceSurface.Evaluate(coordinates);
+  HarmonicData harmonic;
+  std::string message;
+  ASSERT_EQ(ComputeHarmonicData(coordinates, masses, point.hessian, harmonic, message),
+            Status::kOk)
+      << message;
+  const std::size_t m = harmonic.vibrationalModeCount;
+  ASSERT_EQ(m, 3U);
+
+  // A symmetric quartic table Phi_i j k l; every four-index pattern for three
+  // modes has a repeated index, so the complete tensor is semi-diagonal.
+  const std::map<std::array<std::size_t, 4>, double> table = {
+      {{0, 0, 0, 0}, 300.0}, {{0, 0, 0, 1}, 80.0}, {{0, 0, 0, 2}, -40.0},
+      {{0, 0, 1, 1}, 150.0}, {{0, 0, 1, 2}, 55.0}, {{0, 0, 2, 2}, -120.0},
+      {{0, 1, 1, 1}, -30.0}, {{0, 1, 1, 2}, 65.0}, {{0, 1, 2, 2}, 90.0},
+      {{0, 2, 2, 2}, 45.0},  {{1, 1, 1, 1}, 400.0}, {{1, 1, 1, 2}, -110.0},
+      {{1, 1, 2, 2}, -160.0}, {{1, 2, 2, 2}, 70.0}, {{2, 2, 2, 2}, 330.0}};
+  const auto quartic = [&](std::size_t a, std::size_t b, std::size_t c,
+                           std::size_t d) {
+    std::array<std::size_t, 4> key = {a, b, c, d};
+    std::sort(key.begin(), key.end());
+    return table.at(key);
+  };
+  std::vector<double> semiTensor(m * m * m, 0.0);
+  for (std::size_t a = 0; a < m; ++a) {
+    for (std::size_t b = 0; b < m; ++b) {
+      for (std::size_t c = 0; c < m; ++c) {
+        semiTensor[(a * m + b) * m + c] = quartic(a, b, c, c);
+      }
+    }
+  }
+  std::vector<double> massesElectronVector(massesElectron.begin(), massesElectron.end());
+  std::vector<double> modes = harmonic.normalModes;
+  std::vector<double> cubic(m * m * m, 0.0);
+  NormalPolynomialSurface polynomial(3, massesElectronVector, coordinates, modes,
+                                     harmonic.eigenvalues, cubic);
+  polynomial.SetQuarticSemiDiagonalTensor(semiTensor);
+  CubicQuarticOptions options;
+  options.step = 0.2;
+  CubicQuarticResult result;
+  ASSERT_EQ(ComputeCubicQuarticForceConstants(polynomial, coordinates, harmonic, options, result,
+                                              message),
+            Status::kOk)
+      << message;
+  ASSERT_EQ(result.quarticSemiDiagonal.size(), m * m * m);
+  double worstError = 0.0;
+  for (std::size_t a = 0; a < m; ++a) {
+    for (std::size_t b = 0; b < m; ++b) {
+      for (std::size_t c = 0; c < m; ++c) {
+        const double expected = quartic(a, b, c, c);
+        const double actual = result.quarticSemiDiagonal[(a * m + b) * m + c];
+        worstError = std::max(worstError, std::abs(actual - expected));
+        EXPECT_NEAR(actual, expected, 1e-10) << a << "," << b << "," << c;
+        EXPECT_NEAR(actual, result.quarticSemiDiagonal[(b * m + a) * m + c], 1e-12);
+      }
+    }
+    for (std::size_t b = 0; b < m; ++b) {
+      EXPECT_NEAR(result.quarticSemiDiagonal[(a * m + a) * m + b],
+                  result.quarticSemiDiagonal[(b * m + b) * m + a], 1e-12);
+      EXPECT_NEAR(result.quartic[a * m + b],
+                  result.quarticSemiDiagonal[(a * m + a) * m + b], 1e-12);
+    }
+  }
+  RecordProperty("semi_diagonal_quartic_error", Scientific(worstError));
 }
 
 }  // namespace

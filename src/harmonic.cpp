@@ -388,6 +388,7 @@ Status ComputeHarmonicData(std::span<const double> coordinates, std::span<const 
   data.normalToCartesian.resize(dimension * vibrationalCount);
   data.cartesianToNormal.resize(vibrationalCount * dimension);
   data.principalMoments = principalMoments;
+  data.principalAxes = principalAxes;
   for (std::size_t k = 0; k < vibrationalCount; ++k) {
     const double eigenvalue = data.eigenvalues[k];
     const double magnitude = std::sqrt(std::abs(eigenvalue));
@@ -446,7 +447,7 @@ Status ComputeCubicQuarticForceConstants(Surface& surface, std::span<const doubl
   }
   const std::size_t cubicSize = modeCount * modeCount * modeCount;
   std::vector<double> rawCubic(cubicSize, 0.0);
-  std::vector<double> rawQuartic(modeCount * modeCount, 0.0);
+  std::vector<double> rawQuartic(cubicSize, 0.0);
 
   // The equilibrium Hessian projected into the normal basis is diagonal with
   // the harmonic eigenvalues; the second differences subtract it directly.
@@ -547,11 +548,12 @@ Status ComputeCubicQuarticForceConstants(Surface& surface, std::span<const doubl
         rawCubic[(a * modeCount + b) * modeCount + k] =
             (projectedPlus[a * modeCount + b] - projectedMinus[a * modeCount + b]) /
             (2.0 * options.step);
+        const double equilibrium = a == b ? harmonic.eigenvalues[a] : 0.0;
+        rawQuartic[(a * modeCount + b) * modeCount + k] =
+            (projectedPlus[a * modeCount + b] + projectedMinus[a * modeCount + b] -
+             2.0 * equilibrium) /
+            (options.step * options.step);
       }
-      rawQuartic[a * modeCount + k] =
-          (projectedPlus[a * modeCount + a] + projectedMinus[a * modeCount + a] -
-           2.0 * harmonic.eigenvalues[a]) /
-          (options.step * options.step);
     }
   }
 
@@ -574,15 +576,34 @@ Status ComputeCubicQuarticForceConstants(Surface& surface, std::span<const doubl
       }
     }
   }
+  result.quarticSemiDiagonal.assign(cubicSize, 0.0);
+  for (std::size_t a = 0; a < modeCount; ++a) {
+    for (std::size_t b = 0; b < modeCount; ++b) {
+      for (std::size_t c = 0; c < modeCount; ++c) {
+        result.quarticSemiDiagonal[(a * modeCount + b) * modeCount + c] =
+            0.5 * (rawQuartic[(a * modeCount + b) * modeCount + c] +
+                   rawQuartic[(b * modeCount + a) * modeCount + c]);
+      }
+    }
+  }
+  for (std::size_t a = 0; a < modeCount; ++a) {
+    for (std::size_t b = 0; b < modeCount; ++b) {
+      const double average =
+          0.5 * (result.quarticSemiDiagonal[(a * modeCount + a) * modeCount + b] +
+                 result.quarticSemiDiagonal[(b * modeCount + b) * modeCount + a]);
+      result.quarticSemiDiagonal[(a * modeCount + a) * modeCount + b] = average;
+      result.quarticSemiDiagonal[(b * modeCount + b) * modeCount + a] = average;
+    }
+  }
   result.quartic.assign(modeCount * modeCount, 0.0);
   for (std::size_t i = 0; i < modeCount; ++i) {
     for (std::size_t j = 0; j < modeCount; ++j) {
-      const double average =
-          0.5 * (rawQuartic[i * modeCount + j] + rawQuartic[j * modeCount + i]);
-      result.quartic[i * modeCount + j] = average;
+      result.quartic[i * modeCount + j] =
+          result.quarticSemiDiagonal[(i * modeCount + i) * modeCount + j];
     }
   }
-  if (!AllFinite(result.cubic) || !AllFinite(result.quartic)) {
+  if (!AllFinite(result.cubic) || !AllFinite(result.quartic) ||
+      !AllFinite(result.quarticSemiDiagonal)) {
     result = CubicQuarticResult{};
     message = "cubic/quartic force constants: a force constant is not finite";
     return Status::kSurfaceFailed;

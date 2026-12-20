@@ -56,6 +56,17 @@ or wavefunctions.
   entropy, enthalpy, internal energy, Gibbs free energy and heat capacities.
   The entropic quasi-RRHO treatment of low-frequency modes is optional, and an
   imaginary mode is refused with a named reason.
+- **Vibrational perturbation theory** — `ComputeVpt2` evaluates second-order
+  vibrational perturbation theory (VPT2) from the harmonic data and cubic and
+  semi-diagonal quartic force constants: the anharmonicity matrix and constant
+  term, deperturbed fundamentals, overtones and binary combinations, and the
+  anharmonic zero-point energy, with equilibrium Coriolis coupling about the
+  principal axes. Fermi type 1 and type 2 resonances are tested with Martin's
+  window and K criterion and removed from the sums. Turning the variational
+  switch on diagonalises the detected Fermi and Darling-Dennison 1-1 and 2-2
+  resonances in polyads (GVPT2). Thresholds are recorded in the result,
+  linear-rotor Watson handling is explicit, and degenerate frequencies are
+  refused with a named reason.
 
 **Full API documentation: <https://myamlak.github.io/procrustics/>**
 
@@ -187,9 +198,23 @@ against an installed prefix in CI.
 ## Current scope
 
 This release covers coordinates, optimisation, finite-difference surfaces,
-harmonic analysis, semi-numerical cubic and quartic force constants and RRHO
-thermochemistry. Vibrational perturbation theory (VPT2 and GVPT2) and intrinsic
-reaction coordinate following are not part of this release.
+harmonic analysis, semi-numerical cubic and quartic force constants, RRHO
+thermochemistry and vibrational perturbation theory (VPT2 and GVPT2). Intrinsic
+reaction coordinate following is not part of this release.
+
+## Migrating from 0.13.0
+
+Version 0.14.0 adds `procrustics/vpt2.hpp`: `ComputeVpt2`, `Vpt2Options`,
+`Vpt2Result`, `Vpt2Resonance` and `Vpt2ResonanceKind`. `HarmonicData` gains
+`principalAxes`, the orthonormal principal-axis rows (inserted before
+`rotationalConstants`), and `CubicQuarticResult` gains `quarticSemiDiagonal`,
+the full semi-diagonal quartic tensor Phi_a b c c (appended; `ComputeVpt2`
+requires it). Two reasons are appended to `Reason`: `kVpt2NotMinimum` (value
+18, id `procrustics.v1.vpt2.not-minimum`, status `kInvalidArgument`) and
+`kVpt2DegenerateModes` (value 19, id `procrustics.v1.vpt2.degenerate-modes`,
+status `kUnsupported`); `kReasonTableVersion` becomes 3. Existing enum values
+and signatures are unchanged, but positional aggregate initialisation of
+`HarmonicData` or `CubicQuarticResult` needs updating.
 
 ## Migrating from 0.12.0
 
