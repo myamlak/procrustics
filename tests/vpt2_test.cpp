@@ -503,6 +503,34 @@ SyntheticVpt2Fixture DarlingDennison22Fixture() {
                                ZeroCoriolisModes(3), phi3, phi4);
 }
 
+SyntheticVpt2Fixture ExactFermi1Fixture() {
+  const Phi3Table phi3 = {
+      {{0, 0, 0}, 0.0}, {{0, 0, 1}, 0.0}, {{0, 1, 1}, 80.0}, {{1, 1, 1}, 0.0}};
+  const Phi4Table phi4 = {{{0, 0, 0, 0}, 0.0},
+                          {{0, 0, 0, 1}, 0.0},
+                          {{0, 0, 1, 1}, 0.0},
+                          {{0, 1, 1, 1}, 0.0},
+                          {{1, 1, 1, 1}, 0.0}};
+  return BuildSyntheticFixture({1950.0, 1000.0}, {0.0, 0.0, 0.0},
+                               ZeroCoriolisModes(2), phi3, phi4);
+}
+
+SyntheticVpt2Fixture ExactFermi2Fixture() {
+  const Phi3Table phi3 = {
+      {{0, 0, 0}, 0.0}, {{0, 0, 1}, 0.0}, {{0, 0, 2}, 0.0},
+      {{0, 1, 1}, 0.0}, {{0, 1, 2}, 80.0}, {{0, 2, 2}, 0.0},
+      {{1, 1, 1}, 0.0}, {{1, 1, 2}, 0.0}, {{1, 2, 2}, 0.0},
+      {{2, 2, 2}, 0.0}};
+  const Phi4Table phi4 = {
+      {{0, 0, 0, 0}, 0.0}, {{0, 0, 0, 1}, 0.0}, {{0, 0, 0, 2}, 0.0},
+      {{0, 0, 1, 1}, 0.0}, {{0, 0, 1, 2}, 0.0}, {{0, 0, 2, 2}, 0.0},
+      {{0, 1, 1, 1}, 0.0}, {{0, 1, 1, 2}, 0.0}, {{0, 1, 2, 2}, 0.0},
+      {{0, 2, 2, 2}, 0.0}, {{1, 1, 1, 1}, 0.0}, {{1, 1, 1, 2}, 0.0},
+      {{1, 1, 2, 2}, 0.0}, {{1, 2, 2, 2}, 0.0}, {{2, 2, 2, 2}, 0.0}};
+  return BuildSyntheticFixture({1950.0, 1100.0, 845.0}, {0.0, 0.0, 0.0},
+                               ZeroCoriolisModes(3), phi3, phi4);
+}
+
 SyntheticVpt2Fixture CombinedResonanceFixture() {
   const Phi3Table phi3 = {
       {{0, 0, 0}, 110.0}, {{0, 0, 1}, 60.0},  {{0, 0, 2}, 40.0},
@@ -632,7 +660,7 @@ TEST(Vpt2, FermiType1DeperturbationAndVariationalTreatment) {
   EXPECT_DOUBLE_EQ(resonance.harmonicGap, 30.0);
   EXPECT_NEAR(resonance.coupling, 75.0, 1e-9);
   EXPECT_NEAR(resonance.martin, 1171.875, 1e-9);
-  EXPECT_NEAR(deperturbed.chi0, 1.752414141795919, 1e-6);
+  EXPECT_NEAR(deperturbed.chi0, 1.434351953585136, 1e-6);
   EXPECT_NEAR(deperturbed.chi[0], 24.078871767006746, 1e-6);
   EXPECT_NEAR(deperturbed.chi[1], 41.03156087041237, 1e-6);
   EXPECT_NEAR(deperturbed.chi[3], 7.885237259959172, 1e-6);
@@ -641,7 +669,7 @@ TEST(Vpt2, FermiType1DeperturbationAndVariationalTreatment) {
   ExpectNearList(deperturbed.overtones,
                  {4245.504791472453, 2088.3429844301672});
   EXPECT_NEAR(deperturbed.combinations[1], 3175.991339794757, 1e-6);
-  EXPECT_NEAR(deperturbed.zeroPointEnergy, 1535.0013316161405, 1e-6);
+  EXPECT_NEAR(deperturbed.zeroPointEnergy, 1534.683269427930, 1e-6);
 
   Vpt2Options plainOptions;
   plainOptions.deperturbFermi = false;
@@ -696,7 +724,7 @@ TEST(Vpt2, FermiType2DeperturbationAndVariationalTreatment) {
   EXPECT_DOUBLE_EQ(resonance.harmonicGap, 10.0);
   EXPECT_NEAR(resonance.coupling, 88.38834764831843, 1e-9);
   EXPECT_NEAR(resonance.martin, 61035.15625, 1e-9);
-  EXPECT_NEAR(deperturbed.chi0, 6.1190867542356955, 1e-6);
+  EXPECT_NEAR(deperturbed.chi0, 8.440479128930772, 1e-6);
   EXPECT_NEAR(deperturbed.chi[0 * 3 + 1], 32.42026545026528, 1e-6);
   EXPECT_NEAR(deperturbed.chi[1 * 3 + 2], -50.72176110437648, 1e-6);
   EXPECT_NEAR(deperturbed.chi[2 * 3 + 2], 16.873524493985048, 1e-6);
@@ -705,7 +733,7 @@ TEST(Vpt2, FermiType2DeperturbationAndVariationalTreatment) {
   ExpectNearList(deperturbed.overtones,
                  {5193.150316037, 2772.921524332775, 2426.1224358239942});
   EXPECT_NEAR(deperturbed.combinations[1 * 3 + 2], 2506.7228578155423, 1e-6);
-  EXPECT_NEAR(deperturbed.zeroPointEnergy, 2536.177440647368, 1e-6);
+  EXPECT_NEAR(deperturbed.zeroPointEnergy, 2538.498833022063, 1e-6);
 
   Vpt2Options plainOptions;
   plainOptions.deperturbFermi = false;
@@ -745,6 +773,38 @@ TEST(Vpt2, FermiType2DeperturbationAndVariationalTreatment) {
                  Scientific(variational.fundamentals[0]));
 }
 
+TEST(Vpt2, FermiDeperturbedChi0MatchesExactSecondOrderGroundEnergy) {
+  // Cubic-only fixtures. The deperturbed chi0 equals the exact dense
+  // oscillator-basis second-order ground energy minus the chi contributions;
+  // tests/vpt2_reference.py verifies the same identity independently.
+  {
+    const SyntheticVpt2Fixture fixture = ExactFermi1Fixture();
+    Vpt2Options options;
+    const Vpt2Result result =
+        ComputeVpt2(fixture.harmonic, fixture.forceConstants, options);
+    ASSERT_EQ(result.status, Status::kOk) << result.message;
+    ASSERT_EQ(result.resonances.size(), 1U);
+    EXPECT_EQ(result.resonances[0].kind, Vpt2ResonanceKind::kFermiType1);
+    EXPECT_NEAR(result.chi0, -0.0379746835443037, 1e-9);
+    EXPECT_NEAR(result.zeroPointEnergy, 1474.79617007465, 1e-8);
+    RecordProperty("exact_fermi1_chi0", Scientific(result.chi0));
+    RecordProperty("exact_fermi1_zpe", Scientific(result.zeroPointEnergy));
+  }
+  {
+    const SyntheticVpt2Fixture fixture = ExactFermi2Fixture();
+    Vpt2Options options;
+    const Vpt2Result result =
+        ComputeVpt2(fixture.harmonic, fixture.forceConstants, options);
+    ASSERT_EQ(result.status, Status::kOk) << result.message;
+    ASSERT_EQ(result.resonances.size(), 1U);
+    EXPECT_EQ(result.resonances[0].kind, Vpt2ResonanceKind::kFermiType2);
+    EXPECT_NEAR(result.chi0, 0.157349166240919, 1e-9);
+    EXPECT_NEAR(result.zeroPointEnergy, 1947.2946084724, 1e-8);
+    RecordProperty("exact_fermi2_chi0", Scientific(result.chi0));
+    RecordProperty("exact_fermi2_zpe", Scientific(result.zeroPointEnergy));
+  }
+}
+
 TEST(Vpt2, DarlingDennisonResonancesAndPolyadMixing) {
   const SyntheticVpt2Fixture fixture = DarlingDennison11Fixture();
   Vpt2Options deperturbedOptions;
@@ -778,8 +838,8 @@ TEST(Vpt2, DarlingDennisonResonancesAndPolyadMixing) {
   EXPECT_EQ(variational.resonances[2].leftModes, (std::vector<std::uint32_t>{0, 0}));
   EXPECT_EQ(variational.resonances[2].rightModes, (std::vector<std::uint32_t>{0, 1}));
   EXPECT_NEAR(variational.resonances[2].coupling, 135.972602804614, 1e-6);
-  EXPECT_EQ(variational.resonances[3].leftModes, (std::vector<std::uint32_t>{1, 1}));
-  EXPECT_EQ(variational.resonances[3].rightModes, (std::vector<std::uint32_t>{0, 1}));
+  EXPECT_EQ(variational.resonances[3].leftModes, (std::vector<std::uint32_t>{0, 1}));
+  EXPECT_EQ(variational.resonances[3].rightModes, (std::vector<std::uint32_t>{1, 1}));
   EXPECT_NEAR(variational.resonances[3].coupling, 128.279729623145, 1e-6);
   ExpectNearList(variational.fundamentals,
                  {2154.316590659392, 2029.1402400770953});
@@ -834,8 +894,8 @@ TEST(Vpt2, DarlingDennison22CouplingAndVariationalShift) {
   ASSERT_EQ(variational.resonances.size(), 1U);
   const Vpt2Resonance& resonance = variational.resonances[0];
   EXPECT_EQ(resonance.kind, Vpt2ResonanceKind::kDarlingDennison22);
-  EXPECT_EQ(resonance.leftModes, (std::vector<std::uint32_t>{1, 1}));
-  EXPECT_EQ(resonance.rightModes, (std::vector<std::uint32_t>{0, 2}));
+  EXPECT_EQ(resonance.leftModes, (std::vector<std::uint32_t>{0, 2}));
+  EXPECT_EQ(resonance.rightModes, (std::vector<std::uint32_t>{1, 1}));
   EXPECT_DOUBLE_EQ(resonance.harmonicGap, 10.0);
   EXPECT_NEAR(resonance.coupling, 104.22866635689125, 1e-6);
   EXPECT_EQ(resonance.martin, 0.0);
@@ -859,6 +919,8 @@ TEST(Vpt2, CombinedFermiAndDarlingDennisonShareAPolyad) {
   ASSERT_EQ(deperturbed.status, Status::kOk) << deperturbed.message;
   ASSERT_EQ(deperturbed.resonances.size(), 1U);
   EXPECT_EQ(deperturbed.resonances[0].kind, Vpt2ResonanceKind::kFermiType1);
+  EXPECT_NEAR(deperturbed.chi0, -12.1331311960912, 1e-6);
+  EXPECT_NEAR(deperturbed.zeroPointEnergy, 2530.81592442624, 1e-6);
   ExpectNearList(deperturbed.fundamentals,
                  {2105.719278127373, 2099.726222629035, 1029.346393028111});
   ExpectNearList(deperturbed.overtones,
@@ -881,6 +943,9 @@ TEST(Vpt2, CombinedFermiAndDarlingDennisonShareAPolyad) {
   EXPECT_NEAR(variational.resonances[1].coupling, 58.71770587369167, 1e-6);
   EXPECT_EQ(variational.resonances[2].kind, Vpt2ResonanceKind::kDarlingDennison22);
   EXPECT_NEAR(variational.resonances[2].coupling, 39.54530439735266, 1e-6);
+  EXPECT_EQ(variational.resonances[4].leftModes, (std::vector<std::uint32_t>{0, 1}));
+  EXPECT_EQ(variational.resonances[4].rightModes, (std::vector<std::uint32_t>{1, 1}));
+  EXPECT_NEAR(variational.resonances[4].coupling, 123.43010935997947, 1e-6);
   EXPECT_EQ(variational.resonances[5].leftModes, (std::vector<std::uint32_t>{0, 2}));
   EXPECT_EQ(variational.resonances[5].rightModes, (std::vector<std::uint32_t>{1, 2}));
   EXPECT_NEAR(variational.resonances[5].coupling, 72.25140443758414, 1e-6);

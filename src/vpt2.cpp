@@ -695,7 +695,7 @@ Vpt2Result ComputeVpt2(const HarmonicData& harmonic, const CubicQuarticResult& f
       if (options.deperturbFermi && type1Pairs.find({i, j}) != type1Pairs.end()) {
         const double phi = phi3[(i * M + j) * M + j];
         chi0Raw -= 3.0 * omega[j] * phi * phi /
-                   (4.0 * omega[i] * omega[i] + 2.0 * omega[i] * omega[j]);
+                   (4.0 * omega[j] * omega[j] + 2.0 * omega[i] * omega[j]);
       } else {
         const double phi = phi3[(i * M + j) * M + j];
         chi0Raw += 3.0 * omega[i] * phi * phi /
@@ -716,15 +716,19 @@ Vpt2Result ComputeVpt2(const HarmonicData& harmonic, const CubicQuarticResult& f
         const double wk = omega[k];
         double d_ij = 0.0;
         double d_0 = 0.0;
+        // With F1 = wi+wj-wk, F2 = wi+wj+wk, F3 = wi-wj+wk, F4 =
+        // wi-wj-wk, the partial fractions of -8 wi wj wk / (F1 F2 F3 F4)
+        // are 1/F1 - 1/F2 + 1/F3 - 1/F4; each resonant branch drops the
+        // singular term.
         if (resonant(k, i, j)) {
           d_ij = (1.0 / (wi + wj + wk) + 1.0 / (-wi + wj + wk) + 1.0 / (wi - wj + wk)) / -2.0;
-          d_0 = 1.0 / (wi + wj + wk) - 1.0 / (wi - wj + wk) - 1.0 / (-wi + wj + wk);
+          d_0 = -1.0 / (wi + wj + wk) + 1.0 / (wi - wj + wk) - 1.0 / (wi - wj - wk);
         } else if (resonant(i, j, k)) {
           d_ij = (1.0 / (wi + wj + wk) - 1.0 / (wi + wj - wk) + 1.0 / (wi - wj + wk)) / -2.0;
-          d_0 = 1.0 / (wi + wj + wk) - 1.0 / (wi + wj - wk) - 1.0 / (wi - wj + wk);
+          d_0 = 1.0 / (wi + wj - wk) - 1.0 / (wi + wj + wk) + 1.0 / (wi - wj + wk);
         } else if (resonant(j, i, k)) {
           d_ij = (1.0 / (wi + wj + wk) - 1.0 / (wi + wj - wk) + 1.0 / (-wi + wj + wk)) / -2.0;
-          d_0 = 1.0 / (wi + wj + wk) - 1.0 / (wi + wj - wk) - 1.0 / (-wi + wj + wk);
+          d_0 = 1.0 / (wi + wj - wk) - 1.0 / (wi + wj + wk) - 1.0 / (wi - wj - wk);
         } else {
           const double delta = (wi + wj - wk) * (wi + wj + wk) * (wi - wj + wk) * (wi - wj - wk);
           d_ij = 2.0 * wk * (wi * wi + wj * wj - wk * wk) / delta;
@@ -884,8 +888,13 @@ Vpt2Result ComputeVpt2(const HarmonicData& harmonic, const CubicQuarticResult& f
         }
         Vpt2Resonance resonance;
         resonance.kind = Vpt2ResonanceKind::kDarlingDennison22;
-        resonance.leftModes = twoQuanta[a].key;
-        resonance.rightModes = twoQuanta[b].key;
+        std::vector<std::uint32_t> leftKey = twoQuanta[a].key;
+        std::vector<std::uint32_t> rightKey = twoQuanta[b].key;
+        if (rightKey < leftKey) {
+          std::swap(leftKey, rightKey);
+        }
+        resonance.leftModes = std::move(leftKey);
+        resonance.rightModes = std::move(rightKey);
         resonance.harmonicGap = gap;
         resonance.coupling = coupling;
         variationalResonances.push_back(std::move(resonance));

@@ -379,7 +379,7 @@ def vpt2(omega, rotational, zeta, phi3, semi, options=None):
                     * omega[j]
                     * phi
                     * phi
-                    / (4.0 * omega[i] ** 2 + 2.0 * omega[i] * omega[j])
+                    / (4.0 * omega[j] ** 2 + 2.0 * omega[i] * omega[j])
                 )
             else:
                 phi = phi3[(i * modes + j) * modes + j]
@@ -407,6 +407,9 @@ def vpt2(omega, rotational, zeta, phi3, semi, options=None):
                     / omega[k]
                 )
                 wi, wj, wk = omega[i], omega[j], omega[k]
+                # F1 = wi+wj-wk, F2 = wi+wj+wk, F3 = wi-wj+wk,
+                # F4 = wi-wj-wk: -8 wi wj wk / (F1 F2 F3 F4) =
+                # 1/F1 - 1/F2 + 1/F3 - 1/F4, dropping the resonant term.
                 if resonant(k, i, j):
                     d_ij = (
                         1.0 / (wi + wj + wk)
@@ -414,9 +417,9 @@ def vpt2(omega, rotational, zeta, phi3, semi, options=None):
                         + 1.0 / (wi - wj + wk)
                     ) / -2.0
                     d_0 = (
-                        1.0 / (wi + wj + wk)
-                        - 1.0 / (wi - wj + wk)
-                        - 1.0 / (-wi + wj + wk)
+                        -1.0 / (wi + wj + wk)
+                        + 1.0 / (wi - wj + wk)
+                        - 1.0 / (wi - wj - wk)
                     )
                 elif resonant(i, j, k):
                     d_ij = (
@@ -425,9 +428,9 @@ def vpt2(omega, rotational, zeta, phi3, semi, options=None):
                         + 1.0 / (wi - wj + wk)
                     ) / -2.0
                     d_0 = (
-                        1.0 / (wi + wj + wk)
-                        - 1.0 / (wi + wj - wk)
-                        - 1.0 / (wi - wj + wk)
+                        1.0 / (wi + wj - wk)
+                        - 1.0 / (wi + wj + wk)
+                        + 1.0 / (wi - wj + wk)
                     )
                 elif resonant(j, i, k):
                     d_ij = (
@@ -436,9 +439,9 @@ def vpt2(omega, rotational, zeta, phi3, semi, options=None):
                         + 1.0 / (-wi + wj + wk)
                     ) / -2.0
                     d_0 = (
-                        1.0 / (wi + wj + wk)
-                        - 1.0 / (wi + wj - wk)
-                        - 1.0 / (-wi + wj + wk)
+                        1.0 / (wi + wj - wk)
+                        - 1.0 / (wi + wj + wk)
+                        - 1.0 / (wi - wj - wk)
                     )
                 else:
                     delta = (
@@ -567,15 +570,12 @@ def vpt2(omega, rotational, zeta, phi3, semi, options=None):
                     "darlingDennisonThreshold"
                 ]:
                     continue
+                left_key = two_quanta[a_index][0]
+                right_key = two_quanta[b_index][0]
+                if right_key < left_key:
+                    left_key, right_key = right_key, left_key
                 variational_resonances.append(
-                    (
-                        "DD22",
-                        two_quanta[a_index][0],
-                        two_quanta[b_index][0],
-                        gap,
-                        coupling,
-                        0.0,
-                    )
+                    ("DD22", left_key, right_key, gap, coupling, 0.0)
                 )
     result["resonances"] = variational_resonances
     if not variational_resonances:
@@ -866,6 +866,79 @@ def print_case(name, result):
               f"coupling {coupling:.15g} martin {martin:.12g}")
 
 
+def exact_ground_second_order(omega, phi3, semi):
+    """Exact second-order perturbation correction to the ground energy.
+
+    Built from dense oscillator-basis V3, V4 and H_Cor matrices. Transitions
+    with a vanishing harmonic denominator are not resonant from the ground
+    state for positive frequencies; any such term is skipped explicitly.
+    """
+    modes = len(omega)
+    v3, v4, h_coriolis, energies, _ = build_fock(
+        modes, 7, omega, phi3, semi, [0.0, 0.0, 0.0], np.zeros((3, modes, modes))
+    )
+    correction = float(v4[0, 0].real + h_coriolis[0, 0].real)
+    for index in range(1, len(energies)):
+        denominator = -energies[index]
+        if abs(denominator) < 1e-9:
+            continue
+        correction += float(v3[index, 0] ** 2 / denominator)
+    return correction
+
+
+def exact_deperturbed_chi0(omega, phi3, semi, options=None):
+    """The deperturbed chi0 from the exact ground-state perturbation sum."""
+    result = vpt2(
+        omega,
+        [0.0, 0.0, 0.0],
+        np.zeros((3, len(omega), len(omega))),
+        phi3,
+        semi,
+        options,
+    )
+    chi = result["chi"]
+    modes = len(omega)
+    correction = exact_ground_second_order(omega, phi3, semi)
+    exact = correction - 0.25 * sum(chi[i, i] for i in range(modes))
+    exact -= 0.25 * sum(
+        chi[i, j] for i in range(modes) for j in range(i + 1, modes)
+    )
+    return result["chi0"], float(exact), result
+
+
+def fixture_exact_fermi1():
+    modes = 2
+    omega = [1950.0, 1000.0]
+    phi3 = make_phi3(
+        modes,
+        {(0, 0, 0): 0.0, (0, 0, 1): 0.0, (0, 1, 1): 80.0, (1, 1, 1): 0.0},
+    )
+    semi = np.zeros(modes**3)
+    return omega, phi3, semi
+
+
+def fixture_exact_fermi2():
+    modes = 3
+    omega = [1950.0, 1100.0, 845.0]
+    phi3 = make_phi3(
+        modes,
+        {
+            (0, 0, 0): 0.0,
+            (0, 0, 1): 0.0,
+            (0, 0, 2): 0.0,
+            (0, 1, 1): 0.0,
+            (0, 1, 2): 80.0,
+            (0, 2, 2): 0.0,
+            (1, 1, 1): 0.0,
+            (1, 1, 2): 0.0,
+            (1, 2, 2): 0.0,
+            (2, 2, 2): 0.0,
+        },
+    )
+    semi = np.zeros(modes**3)
+    return omega, phi3, semi
+
+
 def main():
     fixtures = [
         ("nonlinear", fixture_nonlinear, {}),
@@ -894,6 +967,17 @@ def main():
         else:
             options = extra
         print_case(name, vpt2(omega, rotational, zeta, phi3, semi, options))
+    for name, builder in (("exact_fermi1", fixture_exact_fermi1),
+                          ("exact_fermi2", fixture_exact_fermi2)):
+        omega, phi3, semi = builder()
+        closed_form, exact, result = exact_deperturbed_chi0(omega, phi3, semi)
+        print(f"== {name}")
+        print(f"chi0_closed_form {closed_form:.15g}")
+        print(f"chi0_exact {exact:.15g}")
+        print(f"chi0_difference {closed_form - exact:.3e}")
+        print(f"zpe {result['zpe']:.15g}")
+        if abs(closed_form - exact) > 1e-10:
+            raise SystemExit(f"{name}: deperturbed chi0 disagrees with exact sum")
 
 
 if __name__ == "__main__":
