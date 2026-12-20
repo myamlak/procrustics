@@ -2,8 +2,8 @@
 
 A standalone C++23 library for molecular geometry optimisation: internal
 coordinates, restricted-step minimisation, Cartesian L-BFGS, constraints,
-first-order saddle searches, finite-difference surfaces, harmonic analysis and
-thermochemistry.
+first-order saddle searches, finite-difference surfaces, harmonic analysis,
+thermochemistry and vibrational perturbation theory.
 
 The library is independent of any electronic-structure program. It knows
 only the surface seam declared here: a caller supplies energies, gradients
@@ -39,9 +39,12 @@ on it.
 - **Thermochemistry** — RRHO partition functions for nonlinear, linear and
   monatomic species with a symmetry number, electronic degeneracy, 1 bar
   default pressure and optional quasi-RRHO vibrational entropy.
+- **VPT2 and GVPT2** — deperturbed second-order vibrational perturbation
+  theory with Coriolis coupling about the principal axes, Fermi resonance
+  detection and deperturbation, and variational polyad diagonalisation of Fermi
+  and Darling-Dennison resonances.
 
-Vibrational perturbation theory (VPT2 and GVPT2) and intrinsic reaction
-coordinate following are not part of this release.
+Intrinsic reaction coordinate following is not part of this release.
 
 ## Units and layout
 
@@ -49,6 +52,13 @@ Cartesian coordinates are in Bohr, atom-major: entry 3*i + d is direction d
 of atom i, and the caller's atom order is never permuted. Energies are in
 Hartree, gradients in Hartree/Bohr, Hessians in Hartree/Bohr^2, distances in
 Bohr and angles in radians.
+
+## Migrating from 0.13.0
+
+Version 0.14.0 adds `procrustics/vpt2.hpp`, the `HarmonicData::principalAxes`
+and `CubicQuarticResult::quarticSemiDiagonal` fields, the reasons
+`Reason::kVpt2NotMinimum` and `Reason::kVpt2DegenerateModes`, and reason table
+version 3. See the README's migration section for details.
 
 ## Migrating from 0.12.0
 
@@ -88,8 +98,8 @@ matrix, the metric, the back-transformation and second derivatives.
 finite-difference surfaces, convergence profiles and result records.
 
 @defgroup procrustics-vibrations Harmonic analysis and force constants
-@brief Mass-weighted normal modes, frequencies, rotational constants and
-semi-numerical cubic and quartic force constants.
+@brief Mass-weighted normal modes, frequencies, rotational constants,
+semi-numerical cubic and quartic force constants, VPT2 and GVPT2.
 
 @defgroup procrustics-thermochemistry Thermochemistry
 @brief RRHO partition functions, standard thermodynamic functions, symmetry

@@ -61,6 +61,9 @@ inline constexpr double kDefaultLinearityThreshold = 1e-6;
 /// - `principalMoments` are the descending principal moments of inertia about
 ///   the centre of mass, in electron masses times Bohr squared; a linear
 ///   molecule has one zero moment and a single atom three zeros.
+/// - `principalAxes` holds the matching unit vectors in the Cartesian frame,
+///   row k belonging to `principalMoments[k]`; the three rows form an
+///   orthonormal triad (the eigenvector signs are arbitrary).
 /// - `rotationalConstants` corresponds elementwise to `principalMoments`, in
 ///   cm^-1: kWavenumbersPerHartree / (2 I) for a non-zero moment and zero for
 ///   a zero moment.
@@ -87,6 +90,9 @@ struct HarmonicData {
   std::vector<double> cartesianToNormal;
   /// Principal moments of inertia, electron-mass Bohr^2, descending.
   std::array<double, 3> principalMoments{};
+  /// Principal axes as unit vectors in the Cartesian frame, elementwise with
+  /// principalMoments: principalAxes[k] belongs to principalMoments[k].
+  std::array<std::array<double, 3>, 3> principalAxes{};
   /// Rotational constants in cm^-1, elementwise with principalMoments.
   std::array<double, 3> rotationalConstants{};
   /// Harmonic zero-point energy over the positive-frequency modes, Hartree.
@@ -133,10 +139,11 @@ struct CubicQuarticOptions {
 ///
 /// The cubic tensor holds Phi_i j k = d^3 V / dQ_i dQ_j dQ_k, fully symmetric,
 /// as a flat row-major shape {M, M, M}, where M is the vibrational mode count.
-/// `quartic` holds the semi-diagonal quartic constants Phi_i i j j as a flat
-/// row-major M x M matrix, symmetric in i and j; its diagonal holds
-/// Phi_i i i i. The constants are in Hartree in the mass-weighted normal
-/// coordinates Q whose reduced mass is one electron mass.
+/// `quarticSemiDiagonal` holds every semi-diagonal quartic derivative
+/// Phi_a b c c (at least two equal indices) as a flat row-major shape
+/// {M, M, M}, symmetric in a and b; `quartic` is its a == b slice Phi_i i j j
+/// as a flat row-major M x M matrix. The constants are in Hartree in the
+/// mass-weighted normal coordinates Q whose reduced mass is one electron mass.
 ///
 /// The constants follow from the Hessians at the 2M displaced geometries
 /// x +- step * normalToCartesian.col(k), whose Hessians are transformed into
@@ -146,7 +153,8 @@ struct CubicQuarticOptions {
 /// semi-diagonal quartic constants its central second differences, following
 /// the semi-numerical force field of V. Barone, J. Chem. Phys. 122, 014108
 /// (2005), doi:10.1063/1.1824881. Each constant is averaged over its
-/// equivalent index orderings.
+/// equivalent index orderings; the full semi-diagonal tensor is returned in
+/// `quarticSemiDiagonal` and its Phi_i i j j matrix in `quartic`.
 /// \ingroup procrustics-vibrations
 struct CubicQuarticResult {
   std::size_t modeCount = 0; ///< Vibrational mode count M.
@@ -156,6 +164,11 @@ struct CubicQuarticResult {
   std::vector<double> cubic;
   /// Semi-diagonal quartic constants Phi_i i j j, row-major shape {M, M}, Hartree.
   std::vector<double> quartic;
+  /// Full semi-diagonal quartic tensor Phi_a b c c, row-major shape {M, M, M},
+  /// Hartree: entry (a*M + b)*M + c is Phi_a b c c, symmetric in a and b. It
+  /// contains every quartic derivative with at least two equal indices; the
+  /// entries with a == b are `quartic[a*M + b]`.
+  std::vector<double> quarticSemiDiagonal;
 };
 
 /// Computes the semi-numerical cubic and semi-diagonal quartic force constants

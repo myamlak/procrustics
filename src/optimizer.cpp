@@ -74,6 +74,10 @@ const char* ReasonId(Reason reason) noexcept {
       return "procrustics.v1.minimize.eigen-failure";
     case Reason::kThermoImaginaryMode:
       return "procrustics.v1.thermo.imaginary-mode";
+    case Reason::kVpt2NotMinimum:
+      return "procrustics.v1.vpt2.not-minimum";
+    case Reason::kVpt2DegenerateModes:
+      return "procrustics.v1.vpt2.degenerate-modes";
   }
   return "";
 }
@@ -99,7 +103,10 @@ Status StatusOf(Reason reason) noexcept {
     case Reason::kInvalidInput:
     case Reason::kInvalidStart:
     case Reason::kThermoImaginaryMode:
+    case Reason::kVpt2NotMinimum:
       return Status::kInvalidArgument;
+    case Reason::kVpt2DegenerateModes:
+      return Status::kUnsupported;
     case Reason::kTransitionStateUnsupported:
     case Reason::kConstraintsUnsupported:
       return Status::kUnsupported;
