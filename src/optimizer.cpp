@@ -78,6 +78,8 @@ const char* ReasonId(Reason reason) noexcept {
       return "procrustics.v1.vpt2.not-minimum";
     case Reason::kVpt2DegenerateModes:
       return "procrustics.v1.vpt2.degenerate-modes";
+    case Reason::kRootLost:
+      return "procrustics.v1.root.lost";
   }
   return "";
 }
@@ -89,6 +91,7 @@ Status StatusOf(Reason reason) noexcept {
     case Reason::kStepLimit:
     case Reason::kTrustCollapse:
     case Reason::kEigenFailure:
+    case Reason::kRootLost:
       return Status::kNotConverged;
     case Reason::kGradientInconsistent:
     case Reason::kSurfaceNotConverged:

@@ -67,6 +67,12 @@ or wavefunctions.
   resonances in polyads (GVPT2). Thresholds are recorded in the result,
   linear-rotor Watson handling is explicit, and degenerate frequencies are
   refused with a named reason.
+- **Excited-state root following** — `FollowRoot` tracks a state across
+  geometries by the maximum normalized absolute overlap of its transition
+  vector under a caller-supplied metric, selecting the candidate regardless of
+  energy order. It returns every overlap and the selected candidate, and
+  reports a lost root, whose best overlap is below the threshold, with a named
+  reason.
 
 **Full API documentation: <https://myamlak.github.io/procrustics/>**
 
@@ -199,8 +205,17 @@ against an installed prefix in CI.
 
 This release covers coordinates, optimisation, finite-difference surfaces,
 harmonic analysis, semi-numerical cubic and quartic force constants, RRHO
-thermochemistry and vibrational perturbation theory (VPT2 and GVPT2). Intrinsic
-reaction coordinate following is not part of this release.
+thermochemistry, vibrational perturbation theory (VPT2 and GVPT2) and
+excited-state root following. Intrinsic reaction coordinate following is not
+part of this release.
+
+## Migrating from 0.14.0
+
+Version 0.15.0 adds `procrustics/root_following.hpp` (`FollowRoot`,
+`RootFollowingOptions`, `RootFollowingResult`) and appends `Reason::kRootLost`
+(value 20, id `procrustics.v1.root.lost`, status `kNotConverged`), so
+`kReasonTableVersion` becomes 4. Existing enum values and signatures are
+unchanged.
 
 ## Migrating from 0.13.0
 
