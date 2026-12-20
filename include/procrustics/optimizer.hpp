@@ -187,6 +187,7 @@ enum class Reason : std::uint16_t {
   kThermoImaginaryMode = 17, ///< Thermochemistry was asked for a geometry with an imaginary mode.
   kVpt2NotMinimum = 18, ///< VPT2 was asked for a geometry with an imaginary mode.
   kVpt2DegenerateModes = 19, ///< VPT2 was asked for degenerate vibrational modes.
+  kRootLost = 20, ///< Root following found no candidate above the overlap threshold.
 };
 
 /// The stable id of a reason: procrustics.v1.\<area>.\<name>, or an empty string
@@ -198,7 +199,7 @@ enum class Reason : std::uint16_t {
 
 /// The table version the ids belong to.
 /// \ingroup procrustics-optimizer
-inline constexpr std::uint32_t kReasonTableVersion = 3;
+inline constexpr std::uint32_t kReasonTableVersion = 4;
 
 /// The Status class a reason reports.
 /// \param reason The reason.

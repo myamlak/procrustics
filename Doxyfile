@@ -1,6 +1,6 @@
 PROJECT_NAME           = procrustics
 PROJECT_BRIEF          = "Molecular geometry optimisation"
-PROJECT_NUMBER         = 0.14.0
+PROJECT_NUMBER         = 0.15.0
 OUTPUT_DIRECTORY       = build/doxygen
 HTML_OUTPUT            = html
 INPUT                  = include/procrustics docs/mainpage.md

@@ -3,7 +3,8 @@
 A standalone C++23 library for molecular geometry optimisation: internal
 coordinates, restricted-step minimisation, Cartesian L-BFGS, constraints,
 first-order saddle searches, finite-difference surfaces, harmonic analysis,
-thermochemistry and vibrational perturbation theory.
+thermochemistry, vibrational perturbation theory and excited-state root
+following.
 
 The library is independent of any electronic-structure program. It knows
 only the surface seam declared here: a caller supplies energies, gradients
@@ -43,6 +44,9 @@ on it.
   theory with Coriolis coupling about the principal axes, Fermi resonance
   detection and deperturbation, and variational polyad diagonalisation of Fermi
   and Darling-Dennison resonances.
+- **Excited-state root following** — maximum normalized overlap tracking of a
+  transition vector across geometries under a caller-supplied metric, with a
+  named lost-root reason.
 
 Intrinsic reaction coordinate following is not part of this release.
 
@@ -52,6 +56,12 @@ Cartesian coordinates are in Bohr, atom-major: entry 3*i + d is direction d
 of atom i, and the caller's atom order is never permuted. Energies are in
 Hartree, gradients in Hartree/Bohr, Hessians in Hartree/Bohr^2, distances in
 Bohr and angles in radians.
+
+## Migrating from 0.14.0
+
+Version 0.15.0 adds `procrustics/root_following.hpp`, the new reason
+`Reason::kRootLost` and reason table version 4. See the README's migration
+section for details.
 
 ## Migrating from 0.13.0
 
@@ -104,6 +114,10 @@ semi-numerical cubic and quartic force constants, VPT2 and GVPT2.
 @defgroup procrustics-thermochemistry Thermochemistry
 @brief RRHO partition functions, standard thermodynamic functions, symmetry
 numbers and the optional quasi-RRHO vibrational entropy.
+
+@defgroup procrustics-root-following Excited-state root following
+@brief Maximum-overlap root tracking across geometries, with named lost-root
+reporting.
 
 ## Versioning
 

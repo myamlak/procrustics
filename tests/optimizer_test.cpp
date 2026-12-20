@@ -854,7 +854,7 @@ TEST(Optimizer, ProfilesCarryTheDesignBars) {
 TEST(Optimizer, TheReasonTableIsPinned) {
   // F1: the full table, its ids and its version. A change that renumbers or
   // renames an id fails here unless kReasonTableVersion is bumped with it.
-  EXPECT_EQ(kReasonTableVersion, 3U);
+  EXPECT_EQ(kReasonTableVersion, 4U);
   EXPECT_EQ(static_cast<std::uint16_t>(Reason::kNone), 0);
   EXPECT_EQ(static_cast<std::uint16_t>(Reason::kStepLimit), 1);
   EXPECT_EQ(static_cast<std::uint16_t>(Reason::kTrustCollapse), 2);
@@ -875,6 +875,7 @@ TEST(Optimizer, TheReasonTableIsPinned) {
   EXPECT_EQ(static_cast<std::uint16_t>(Reason::kThermoImaginaryMode), 17);
   EXPECT_EQ(static_cast<std::uint16_t>(Reason::kVpt2NotMinimum), 18);
   EXPECT_EQ(static_cast<std::uint16_t>(Reason::kVpt2DegenerateModes), 19);
+  EXPECT_EQ(static_cast<std::uint16_t>(Reason::kRootLost), 20);
   EXPECT_STREQ(ReasonId(Reason::kNone), "");
   EXPECT_STREQ(ReasonId(Reason::kStepLimit), "procrustics.v1.minimize.step-limit");
   EXPECT_STREQ(ReasonId(Reason::kTrustCollapse), "procrustics.v1.minimize.trust-collapse");
@@ -899,6 +900,7 @@ TEST(Optimizer, TheReasonTableIsPinned) {
   EXPECT_STREQ(ReasonId(Reason::kVpt2NotMinimum), "procrustics.v1.vpt2.not-minimum");
   EXPECT_STREQ(ReasonId(Reason::kVpt2DegenerateModes),
                "procrustics.v1.vpt2.degenerate-modes");
+  EXPECT_STREQ(ReasonId(Reason::kRootLost), "procrustics.v1.root.lost");
   EXPECT_EQ(StatusOf(Reason::kNone), Status::kOk);
   EXPECT_EQ(StatusOf(Reason::kStepLimit), Status::kNotConverged);
   EXPECT_EQ(StatusOf(Reason::kTrustCollapse), Status::kNotConverged);
@@ -917,6 +919,7 @@ TEST(Optimizer, TheReasonTableIsPinned) {
   EXPECT_EQ(StatusOf(Reason::kThermoImaginaryMode), Status::kInvalidArgument);
   EXPECT_EQ(StatusOf(Reason::kVpt2NotMinimum), Status::kInvalidArgument);
   EXPECT_EQ(StatusOf(Reason::kVpt2DegenerateModes), Status::kUnsupported);
+  EXPECT_EQ(StatusOf(Reason::kRootLost), Status::kNotConverged);
   EXPECT_EQ(StatusOf(Reason::kTransitionStateUnsupported), Status::kUnsupported);
   EXPECT_EQ(StatusOf(Reason::kConstraintsUnsupported), Status::kUnsupported);
 }
