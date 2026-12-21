@@ -23,7 +23,7 @@ concurrency:
 
 # The matrix is LEAN by instruction until repository visibility and runner
 # availability allowed more: Linux x64 gcc and clang Debug+Release, Windows
-# x64 MSVC Debug+Release, macOS arm64 and x64, ASan+UBSan, the zero-warning
+# x64 MSVC Debug+Release, macOS x64, ASan+UBSan, the zero-warning
 # Doxygen gate and the out-of-tree consumer job. A private repository's
 # Actions minutes count against the owner's quota, so a leg is added only
 # when it buys coverage this list does not already have.
@@ -132,8 +132,9 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   # -------------------------------------------------------------------------
-  # macOS, AppleClang: macos-latest is Apple Silicon, macos-15-intel is the
-  # x64 runner. Two more libms under the same code.
+  # macOS, AppleClang: macos-15-intel is the x64 runner. Another libm under
+  # the same code; the Apple Silicon lane was removed because GitHub-hosted
+  # macOS arm64 runners are unavailable.
   # -------------------------------------------------------------------------
   macos:
     name: macos ${{ matrix.label }}
@@ -143,8 +144,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-latest
-            label: arm64
           - runner: macos-15-intel
             label: x64
     steps:
