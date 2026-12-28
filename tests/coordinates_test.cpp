@@ -431,7 +431,8 @@ TEST(Coordinates, SecondDerivativeRefusesSingularAndMismatchedGeometries) {
   EXPECT_EQ(coordinates.SecondDerivative(coordinates.PrimitiveCount(), water.coordinates, second,
                                          message),
             Status::kInvalidArgument);
-  EXPECT_EQ(coordinates.SecondDerivative(angle, {0.0, 0.0, 0.0}, second, message),
+  const std::vector<double> shortGeometry = {0.0, 0.0, 0.0};
+  EXPECT_EQ(coordinates.SecondDerivative(angle, shortGeometry, second, message),
             Status::kInvalidArgument);
   std::vector<double> nonFinite = water.coordinates;
   nonFinite[0] = std::numeric_limits<double>::quiet_NaN();
