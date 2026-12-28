@@ -39,7 +39,7 @@ struct GuardedResult {
 };
 
 TEST(Contract, AllocationFailureHasItsOwnStatusAndName) {
-  EXPECT_EQ(StatusName(Status::kAllocationFailure), "allocation failed");
+  EXPECT_STREQ(StatusName(Status::kAllocationFailure), "allocation failed");
   EXPECT_EQ(static_cast<std::uint8_t>(Status::kAllocationFailure), 5);
 }
 
