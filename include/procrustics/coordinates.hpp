@@ -300,12 +300,21 @@ class InternalCoordinates {
   /// initial-Hessian transform. A rotation primitive returns zero when the
   /// 4x4 eigenproblem fails; in practice that takes a non-finite geometry,
   /// which the solvers refuse beforehand.
+  ///
+  /// The geometry is validated before evaluation: the primitive index must
+  /// name a primitive in the set, coordinates must be finite with length 3N,
+  /// and a primitive whose defining atoms coincide (distance at most 1e-12
+  /// Bohr), an angle with |sin(angle)| at most 1e-8, a dihedral with a
+  /// collinear flank (projected length at most 1e-8 Bohr), or a linear axis
+  /// of length at most 1e-12 Bohr has a singular second derivative and is
+  /// refused with Status::kInvalidArgument.
   /// \param primitive The primitive index.
   /// \param coordinates 3N Cartesian coordinates in Bohr.
   /// \param second Receives the 3N x 3N matrix on success.
   /// \param message Receives an explanation on a non-ok status.
   /// \returns Status::kOk, Status::kInvalidArgument for an out-of-range
-  /// primitive or a singular geometry, or Status::kAllocationFailure.
+  /// primitive, a mismatched or non-finite geometry, or a singular geometry,
+  /// or Status::kAllocationFailure.
   Status SecondDerivative(std::size_t primitive, std::span<const double> coordinates,
                           std::vector<double>& second, std::string& message) const;
 

@@ -225,15 +225,16 @@ Dual2 Sqrt(const Dual2& value) {
 
 Dual2 Acos(const Dual2& value) {
   Dual2 out;
-  const double sine = std::sqrt(1.0 - value.value * value.value);
-  out.value = std::acos(value.value);
+  const double cosine = std::clamp(value.value, -1.0, 1.0);
+  const double sine = std::sqrt(std::max(1.0 - cosine * cosine, 1e-30));
+  out.value = std::acos(cosine);
   for (std::size_t i = 0; i < 12; ++i) {
     out.gradient[i] = -value.gradient[i] / sine;
   }
   for (std::size_t i = 0; i < 12; ++i) {
     for (std::size_t j = 0; j < 12; ++j) {
       out.hessian[i * 12 + j] = -value.hessian[i * 12 + j] / sine -
-                                value.value * value.gradient[i] * value.gradient[j] /
+                                cosine * value.gradient[i] * value.gradient[j] /
                                     (sine * sine * sine);
     }
   }
@@ -244,6 +245,9 @@ Dual2 Atan2(const Dual2& y, const Dual2& x) {
   Dual2 out;
   out.value = std::atan2(y.value, x.value);
   const double denominator = x.value * x.value + y.value * y.value;
+  if (!(denominator > 0.0)) {
+    return out;
+  }
   const double yGradient = x.value / denominator;
   const double xGradient = -y.value / denominator;
   for (std::size_t i = 0; i < 12; ++i) {
@@ -1582,15 +1586,138 @@ bool InternalCoordinates::NeedsRebuild(std::span<const double> coordinates) cons
   return false;
 }
 
+namespace {
+
+constexpr double kSecondDerivativeLengthFloor = 1e-12;
+constexpr double kSecondDerivativeSineFloor = 1e-8;
+
+Status ValidateSecondDerivativeGeometry(const Primitive& primitive,
+                                        std::span<const std::size_t> rigidAtoms,
+                                        std::span<const double> coordinates,
+                                        std::string& message) {
+  if (coordinates.size() % 3 != 0) {
+    message = "the geometry length is not a multiple of three";
+    return Status::kInvalidArgument;
+  }
+  for (const double value : coordinates) {
+    if (!std::isfinite(value)) {
+      message = "the geometry is not finite";
+      return Status::kInvalidArgument;
+    }
+  }
+  const std::size_t atomCount = coordinates.size() / 3;
+  const auto atoms = primitive.atoms;
+  const auto validAtom = [atomCount](std::size_t atom) { return atom < atomCount; };
+  const auto requireAtoms = [&](std::initializer_list<std::size_t> used) {
+    for (const std::size_t atom : used) {
+      if (!validAtom(atoms[atom])) {
+        message = "the geometry does not match the primitive's atoms";
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto requireLength = [&](std::size_t first, std::size_t second) {
+    if (!(Norm(Displacement(coordinates, atoms[first], atoms[second])) >
+          kSecondDerivativeLengthFloor)) {
+      message = "the primitive is singular at coincident atoms";
+      return false;
+    }
+    return true;
+  };
+  switch (primitive.kind) {
+    case PrimitiveKind::kBond:
+    case PrimitiveKind::kInterFragmentBond: {
+      if (!requireAtoms({0, 1}) || !requireLength(0, 1)) {
+        return Status::kInvalidArgument;
+      }
+      break;
+    }
+    case PrimitiveKind::kAngle: {
+      if (!requireAtoms({0, 1, 2}) || !requireLength(0, 1) || !requireLength(2, 1)) {
+        return Status::kInvalidArgument;
+      }
+      const UnitVector u = Unit(Displacement(coordinates, atoms[0], atoms[1]));
+      const UnitVector v = Unit(Displacement(coordinates, atoms[2], atoms[1]));
+      const double cosine = std::clamp(Dot(u.direction, v.direction), -1.0, 1.0);
+      const double sine = std::sqrt(std::max(1.0 - cosine * cosine, 0.0));
+      if (!(sine > kSecondDerivativeSineFloor)) {
+        message = "the angle primitive is singular at a linear or coincident geometry";
+        return Status::kInvalidArgument;
+      }
+      break;
+    }
+    case PrimitiveKind::kLinearBendX:
+    case PrimitiveKind::kLinearBendY: {
+      if (!requireAtoms({0, 1, 2}) || !requireLength(0, 1) || !requireLength(2, 1)) {
+        return Status::kInvalidArgument;
+      }
+      break;
+    }
+    case PrimitiveKind::kDihedral: {
+      if (!requireAtoms({0, 1, 2, 3}) || !requireLength(0, 1) || !requireLength(2, 1) ||
+          !requireLength(3, 2)) {
+        return Status::kInvalidArgument;
+      }
+      const Vec3 b0 = Displacement(coordinates, atoms[0], atoms[1]);
+      const Vec3 b1 = Displacement(coordinates, atoms[2], atoms[1]);
+      const Vec3 b2 = Displacement(coordinates, atoms[3], atoms[2]);
+      const Vec3 b1n = Unit(b1).direction;
+      const Vec3 v = Subtract(b0, Scale(b1n, Dot(b0, b1n)));
+      const Vec3 w = Subtract(b2, Scale(b1n, Dot(b2, b1n)));
+      if (!(Norm(v) > kSecondDerivativeSineFloor) || !(Norm(w) > kSecondDerivativeSineFloor)) {
+        message = "the dihedral primitive is singular at a collinear geometry";
+        return Status::kInvalidArgument;
+      }
+      break;
+    }
+    case PrimitiveKind::kCartesian: {
+      if (!validAtom(atoms[1])) {
+        message = "the geometry does not match the primitive's atoms";
+        return Status::kInvalidArgument;
+      }
+      break;
+    }
+    case PrimitiveKind::kTranslation:
+    case PrimitiveKind::kRotation: {
+      for (const std::size_t atom : rigidAtoms) {
+        if (!validAtom(atom)) {
+          message = "the geometry does not match the primitive's atoms";
+          return Status::kInvalidArgument;
+        }
+      }
+      break;
+    }
+    case PrimitiveKind::kLinearRotation: {
+      if (!requireAtoms({1, 2}) || !requireLength(1, 2)) {
+        return Status::kInvalidArgument;
+      }
+      break;
+    }
+  }
+  return Status::kOk;
+}
+
+}  // namespace
+
 Status InternalCoordinates::SecondDerivative(std::size_t primitive,
                                              std::span<const double> coordinates,
                                              std::vector<double>& second,
                                              std::string& message) const {
   second.clear();
   const Status status = detail::GuardAllocation(&message, [&]() -> Status {
+    if (primitive >= primitives_.size()) {
+      message = "the primitive index is out of range";
+      return Status::kInvalidArgument;
+    }
+    const Primitive& kind = primitives_[primitive];
+    const Status validation =
+        ValidateSecondDerivativeGeometry(kind, rigidAtoms_[primitive], coordinates, message);
+    if (validation != Status::kOk) {
+      return validation;
+    }
     const std::size_t dimension = coordinates.size();
     second.assign(dimension * dimension, 0.0);
-    const Primitive& kind = primitives_[primitive];
     if (kind.kind == PrimitiveKind::kRotation) {
       std::vector<double> local;
       RotationSecondDerivative(kind, rigidAtoms_[primitive], rotationReferences_[primitive],
