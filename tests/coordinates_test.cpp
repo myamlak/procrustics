@@ -404,8 +404,9 @@ TEST(Coordinates, SecondDerivativeRefusesSingularAndMismatchedGeometries) {
 
   // A four-atom dihedral becomes singular when its flanking bonds are
   // collinear with the central bond.
+  const std::vector<Fixture> fixtures = Fixtures();
   const Fixture* peroxide = nullptr;
-  for (const Fixture& fixture : Fixtures()) {
+  for (const Fixture& fixture : fixtures) {
     if (fixture.name == "h2o2") {
       peroxide = &fixture;
     }
