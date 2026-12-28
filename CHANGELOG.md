@@ -2,6 +2,41 @@
 
 All notable changes to `procrustics` are recorded here.
 
+## [0.16.0] - 2026-12-28
+
+### Added
+
+- `Status::kAllocationFailure` and `Reason::kAllocationFailure`: allocation
+  failures (`std::bad_alloc` and `std::length_error`) are caught at every public
+  boundary and returned as values; the coordinate value methods have
+  Status-carrying overloads that report the failure.
+- `BackTransformOutcome` and `BackTransformReport::outcome` distinguish
+  convergence, acceptance above the 1e-10 target but below the documented
+  1e-6 ceiling, and the first-order fallback.
+- `CITATION.cff`, `CHANGELOG.md`, and the full Wang-Song citation for the
+  default TRIC coordinates.
+
+### Changed
+
+- The `Reason` vocabulary (`Reason`, `ReasonId`, `kReasonTableVersion`,
+  `StatusOf`) lives in `status.hpp`; `root_following.hpp`, `vpt2.hpp` and
+  `thermochemistry.hpp` no longer include `optimizer.hpp`. A compile check now
+  builds every public header on its own.
+- `SecondDerivative` validates the primitive index and geometry and refuses
+  coincident atoms, near-linear angles, collinear dihedrals and mismatched
+  geometries with `Status::kInvalidArgument` instead of returning non-finite
+  numbers.
+- The convergence-profile documentation marks every absolute energy-change
+  bar as a library addition, completes the Blondel-Karplus, Coutsias, Lindh
+  and Liu-Nocedal citations, and clarifies the atomic-number and constraint
+  atom-list preconditions.
+
+### Fixed
+
+- CholeskyQR returns failure when the orthogonality defect remains above
+  1e-10 after its second pass, and the rotation near-identity factor comment
+  gives the correct `8/15` second derivative.
+
 ## [0.15.0] - 2026-12-20
 
 ### Added
