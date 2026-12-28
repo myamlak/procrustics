@@ -18,7 +18,9 @@ namespace procrustics {
 
 /// The kinds of primitive internal coordinate.
 ///
-/// The set follows Peng (1996) and Bakken and Helgaker (2002): every bond the
+/// The set follows H. Peng, G. Ayala, B. Schlegel and M. Frisch, J. Comput.
+/// Chem. 17, 49 (1996) and V. Bakken and T. Helgaker, J. Chem. Phys. 117,
+/// 9160 (2002): every bond the
 /// covalent-radius rule recognises, one auxiliary bond between each pair of
 /// fragments, every valence angle (with a pair of smooth linear-bend
 /// coordinates replacing an angle above 175 degrees), and every dihedral about
@@ -191,8 +193,8 @@ struct InternalMetric {
 /// \param message Receives an explanation on a non-ok status.
 /// \param route Which algebra to use.
 /// \returns Status::kOk; Status::kNotConverged when the eigen-decomposition
-/// does not converge or the C route's Cholesky factorisation of the
-/// delocalised basis fails; Status::kInvalidArgument for a zero Cartesian
+/// does not converge or the C route's Cholesky factorisation or
+/// orthonormalisation of the delocalised basis fails; Status::kInvalidArgument for a zero Cartesian
 /// dimension, a size that is not a multiple of it, or a non-finite matrix.
 /// \ingroup procrustics-coordinates
 Status ComputeMetric(std::span<const double> wilsonB, std::size_t cartesianCount,
@@ -331,7 +333,7 @@ class InternalCoordinates {
   /// \param route Which algebra to use; kAuto picks C when nPrim > 3N.
   /// \returns Status::kOk; Status::kInvalidArgument when a coordinate is not
   /// finite; Status::kNotConverged when the metric's eigen-decomposition does
-  /// not converge or the C route's Cholesky factorisation fails.
+  /// not converge or the C route's Cholesky factorisation or orthonormalisation fails.
   Status Metric(std::span<const double> coordinates, InternalMetric& metric,
                 std::string& message, MetricRoute route = MetricRoute::kAuto) const;
 

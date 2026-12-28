@@ -341,7 +341,9 @@ Dual2 DualPrimitiveValue(const Primitive& primitive, std::span<const double> coo
   }
 }
 
-/// The 4x4 Coutsias matrix of a 3x3 correlation matrix R (row-major).
+/// The 4x4 Coutsias matrix of a 3x3 correlation matrix R (row-major):
+/// E. A. Coutsias, C. Seok and K. A. Dill, J. Comput. Chem. 25, 1849-1857
+/// (2004), doi:10.1002/jcc.20110.
 std::array<double, 16> CoutsiasMatrix(const std::array<double, 9>& r) {
   const double r11 = r[0];
   const double r12 = r[1];
@@ -478,7 +480,8 @@ double RotationValueAndDerivative(const Primitive& primitive,
 /// The correlation R is linear in the coordinates, so d2F = 0; everything is
 /// the second-order perturbation of the 4x4 Coutsias eigenproblem, with the
 /// component's chain rule applied at the end. Near q0 = 1 the factor's second
-/// derivative is taken from its series (zero at the point).
+/// derivative is taken from its series; f''(1) = 8/15, but the term multiplies
+/// q_c = 0 at the identity, so this branch uses zero for |q0 - 1| < 1e-8.
 void RotationSecondDerivative(const Primitive& primitive, std::span<const std::size_t> atoms,
                               std::span<const double> reference,
                               std::span<const double> coordinates, std::vector<double>& out) {
@@ -744,7 +747,7 @@ void AddPrimitiveDerivative(const Primitive& primitive, std::span<const double> 
       return;
     }
     case PrimitiveKind::kDihedral: {
-      // Blondel and Karplus (1996).
+      // A. Blondel and M. Karplus, J. Comput. Chem. 17, 1132 (1996).
       const Vec3 r1 = AtomPosition(coordinates, atoms[0]);
       const Vec3 r2 = AtomPosition(coordinates, atoms[1]);
       const Vec3 r3 = AtomPosition(coordinates, atoms[2]);
@@ -949,7 +952,8 @@ bool CholeskyLower(std::vector<double>& matrix, std::size_t n) {
 /// Orthonormalises the columns of an n x a matrix (row-major) by CholeskyQR:
 /// S = U^T U = L L^T and U <- U L^{-T}. A second pass runs if the first
 /// leaves an orthogonality defect above 1e-10. Returns false when a Cholesky
-/// factorisation fails, leaving the basis unguaranteed.
+/// factorisation fails or the defect remains above 1e-10 after the second
+/// pass, leaving the basis unguaranteed.
 bool CholeskyQROrthonormalise(std::vector<double>& u, std::size_t n, std::size_t a) {
   if (a == 0) {
     return true;
@@ -993,7 +997,7 @@ bool CholeskyQROrthonormalise(std::vector<double>& u, std::size_t n, std::size_t
       return true;
     }
   }
-  return true;
+  return false;
 }
 
 }  // namespace
@@ -1134,7 +1138,7 @@ Status ComputeMetric(std::span<const double> wilsonB, std::size_t cartesianCount
     }
   }
   if (!CholeskyQROrthonormalise(metric.delocalised, n, active)) {
-    message = "the delocalised basis's Cholesky factorisation failed";
+    message = "the delocalised basis's Cholesky factorisation or orthonormalisation failed";
     metric = InternalMetric{};
     return Status::kNotConverged;
   }
