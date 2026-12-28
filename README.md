@@ -342,12 +342,17 @@ doi:10.1063/1.4952956.
 
 ## Errors and results
 
-The library never throws across its boundary. Fallible calls return a
-`procrustics::Status` (`kOk`, `kInvalidArgument`, `kNotConverged`,
-`kSurfaceFailed`, `kUnsupported`), or a result struct that carries one, and
-write a human-readable explanation into `message`. Optimiser, thermochemistry, VPT2 and root-following results also
-carry a `Reason`; `ReasonId(reason)` returns its stable id and
-`StatusOf(reason)` its status class.
+The library never throws across its boundary. Allocation failures
+(`std::bad_alloc` and `std::length_error`) are caught at every public entry
+point and returned as `Status::kAllocationFailure` with an `"out of memory"`
+message. Fallible calls return a `procrustics::Status` (`kOk`,
+`kInvalidArgument`, `kNotConverged`, `kSurfaceFailed`, `kUnsupported`,
+`kAllocationFailure`), or a result struct that carries one, and write a
+human-readable explanation into `message`. Optimiser, thermochemistry, VPT2 and
+root-following results also carry a `Reason`; `ReasonId(reason)` returns its
+stable id and `StatusOf(reason)` its status class. The value-returning
+coordinate convenience methods return an empty value on allocation failure;
+their Status-carrying overloads report the condition and message.
 
 ## Scope
 

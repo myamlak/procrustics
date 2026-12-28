@@ -194,8 +194,9 @@ struct InternalMetric {
 /// \param route Which algebra to use.
 /// \returns Status::kOk; Status::kNotConverged when the eigen-decomposition
 /// does not converge or the C route's Cholesky factorisation or
-/// orthonormalisation of the delocalised basis fails; Status::kInvalidArgument for a zero Cartesian
-/// dimension, a size that is not a multiple of it, or a non-finite matrix.
+/// orthonormalisation of the delocalised basis fails; Status::kInvalidArgument
+/// for a zero Cartesian dimension, a size that is not a multiple of it, or a
+/// non-finite matrix; Status::kAllocationFailure on an allocation failure.
 /// \ingroup procrustics-coordinates
 Status ComputeMetric(std::span<const double> wilsonB, std::size_t cartesianCount,
                      InternalMetric& metric, std::string& message,
@@ -253,9 +254,19 @@ class InternalCoordinates {
   /// accepted geometry, the chart changes from step to step: a curvature pair
   /// is formed in the chart of the step that produced it, and the updated
   /// Hessian carries over to the next chart by that approximation. Each call
-  /// bumps ReferenceGeneration.
+  /// bumps ReferenceGeneration. The void overload reports no failure and
+  /// leaves the references unchanged on allocation failure; use the
+  /// Status-returning overload when the failure must be observed.
   /// \param coordinates 3N Cartesian coordinates in Bohr.
   void RefreshReferences(std::span<const double> coordinates);
+
+  /// Moves every rotation primitive's reference geometry to the current one,
+  /// reporting allocation failure.
+  /// \param coordinates 3N Cartesian coordinates in Bohr.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns Status::kOk, or Status::kAllocationFailure without changing the
+  /// references or bumping the generation.
+  Status RefreshReferences(std::span<const double> coordinates, std::string& message);
 
   /// A counter that changes whenever the rotation references change: bumped
   /// by RefreshReferences and by Create. A cached metric is valid only while
@@ -291,7 +302,19 @@ class InternalCoordinates {
   /// which the solvers refuse beforehand.
   /// \param primitive The primitive index.
   /// \param coordinates 3N Cartesian coordinates in Bohr.
-  /// \returns The 3N x 3N matrix.
+  /// \param second Receives the 3N x 3N matrix on success.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns Status::kOk, Status::kInvalidArgument for an out-of-range
+  /// primitive or a singular geometry, or Status::kAllocationFailure.
+  Status SecondDerivative(std::size_t primitive, std::span<const double> coordinates,
+                          std::vector<double>& second, std::string& message) const;
+
+  /// The convenience overload of SecondDerivative; returns an empty vector on
+  /// failure (a singular geometry, an out-of-range primitive or an allocation
+  /// failure). Use the Status overload for the explanation.
+  /// \param primitive The primitive index.
+  /// \param coordinates 3N Cartesian coordinates in Bohr.
+  /// \returns The 3N x 3N matrix, or an empty vector on failure.
   std::vector<double> SecondDerivative(std::size_t primitive,
                                        std::span<const double> coordinates) const;
 
@@ -309,11 +332,30 @@ class InternalCoordinates {
 
   /// The primitive values at one geometry.
   /// \param coordinates 3N Cartesian coordinates in Bohr.
+  /// \param values Receives the value of every primitive, in primitive order.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns Status::kOk or Status::kAllocationFailure.
+  Status Values(std::span<const double> coordinates, std::vector<double>& values,
+                std::string& message) const;
+
+  /// The convenience overload of Values; returns an empty vector on
+  /// allocation failure.
+  /// \param coordinates 3N Cartesian coordinates in Bohr.
   /// \returns The value of every primitive, in primitive order.
   std::vector<double> Values(std::span<const double> coordinates) const;
 
   /// The difference to - from, with dihedral differences wrapped into
   /// (-pi, pi].
+  /// \param to The later values.
+  /// \param from The earlier values.
+  /// \param difference Receives the wrapped difference vector.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns Status::kOk or Status::kAllocationFailure.
+  Status Difference(std::span<const double> to, std::span<const double> from,
+                    std::vector<double>& difference, std::string& message) const;
+
+  /// The convenience overload of Difference; returns an empty vector on
+  /// allocation failure.
   /// \param to The later values.
   /// \param from The earlier values.
   /// \returns The wrapped difference vector.
@@ -333,11 +375,23 @@ class InternalCoordinates {
   /// \param route Which algebra to use; kAuto picks C when nPrim > 3N.
   /// \returns Status::kOk; Status::kInvalidArgument when a coordinate is not
   /// finite; Status::kNotConverged when the metric's eigen-decomposition does
-  /// not converge or the C route's Cholesky factorisation or orthonormalisation fails.
+  /// not converge or the C route's Cholesky factorisation or orthonormalisation
+  /// fails; Status::kAllocationFailure on an allocation failure.
   Status Metric(std::span<const double> coordinates, InternalMetric& metric,
                 std::string& message, MetricRoute route = MetricRoute::kAuto) const;
 
   /// The internal gradient g_q = G^- B g_x = B (C^+ g_x), in factored form.
+  /// \param metric The metric at the same geometry.
+  /// \param cartesianGradient The Cartesian gradient, 3N values.
+  /// \param internalGradient Receives the nPrim values in primitive space.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns Status::kOk or Status::kAllocationFailure.
+  Status ToInternalGradient(const InternalMetric& metric,
+                            std::span<const double> cartesianGradient,
+                            std::vector<double>& internalGradient, std::string& message) const;
+
+  /// The convenience overload of ToInternalGradient; returns an empty vector
+  /// on allocation failure.
   /// \param metric The metric at the same geometry.
   /// \param cartesianGradient The Cartesian gradient, 3N values.
   /// \returns The internal gradient, nPrim values (in primitive space).
@@ -349,6 +403,17 @@ class InternalCoordinates {
   /// B V Lambda^-1/2 reconstruction).
   /// \param metric The metric at the same geometry.
   /// \param cartesianGradient The Cartesian gradient, 3N values.
+  /// \param gradient Receives the activeCount values.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns Status::kOk or Status::kAllocationFailure.
+  Status ToDelocalisedGradient(const InternalMetric& metric,
+                               std::span<const double> cartesianGradient,
+                               std::vector<double>& gradient, std::string& message) const;
+
+  /// The convenience overload of ToDelocalisedGradient; returns an empty
+  /// vector on allocation failure.
+  /// \param metric The metric at the same geometry.
+  /// \param cartesianGradient The Cartesian gradient, 3N values.
   /// \returns The delocalised gradient, activeCount values.
   std::vector<double> ToDelocalisedGradient(const InternalMetric& metric,
                                             std::span<const double> cartesianGradient) const;
@@ -356,6 +421,17 @@ class InternalCoordinates {
   /// The action of the generalised inverse on a primitive-space vector:
   /// G^- v = B C^+ C^+ B^T v, in factored form. The entries scale with the
   /// inverse eigenvalues; for a unit vector e_j the result is column j of G^-.
+  /// \param metric The metric at the same geometry.
+  /// \param vector The primitive-space vector, nPrim values.
+  /// \param result Receives the nPrim values.
+  /// \param message Receives an explanation on a non-ok status.
+  /// \returns Status::kOk or Status::kAllocationFailure.
+  Status ApplyGeneralisedInverse(const InternalMetric& metric,
+                                 std::span<const double> vector, std::vector<double>& result,
+                                 std::string& message) const;
+
+  /// The convenience overload of ApplyGeneralisedInverse; returns an empty
+  /// vector on allocation failure.
   /// \param metric The metric at the same geometry.
   /// \param vector The primitive-space vector, nPrim values.
   /// \returns G^- vector, nPrim values.
@@ -375,7 +451,8 @@ class InternalCoordinates {
   /// \param message Receives an explanation on a non-ok status.
   /// \returns Status::kOk; Status::kInvalidArgument for a non-finite input;
   /// otherwise the status of the metric evaluation that failed inside the
-  /// iteration (its message travels with it).
+  /// iteration (its message travels with it); Status::kAllocationFailure on
+  /// allocation failure.
   Status BackTransform(std::span<const double> coordinates,
                        std::span<const double> internalStep, BackTransformReport& report,
                        std::vector<double>& out, std::string& message) const;

@@ -113,6 +113,7 @@ if (PROCRUSTICS_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
 
     add_executable(procrustics-tests
+        tests/contract_test.cpp
         tests/coordinates_metric_test.cpp
         tests/coordinates_test.cpp
         tests/coordinates_tric_test.cpp

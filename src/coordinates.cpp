@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "allocation_guard.hpp"
 #include "symmetric_eigen.hpp"
 
 namespace procrustics {
@@ -1004,6 +1005,7 @@ bool CholeskyQROrthonormalise(std::vector<double>& u, std::size_t n, std::size_t
 
 Status ComputeMetric(std::span<const double> wilsonB, std::size_t cartesianCount,
                      InternalMetric& metric, std::string& message, MetricRoute route) {
+  return detail::GuardAllocation(&message, [&]() -> Status {
   metric = InternalMetric{};
   if (cartesianCount == 0) {
     message = "a metric needs a non-zero Cartesian dimension";
@@ -1143,6 +1145,7 @@ Status ComputeMetric(std::span<const double> wilsonB, std::size_t cartesianCount
     return Status::kNotConverged;
   }
   return Status::kOk;
+  });
 }
 
 Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
@@ -1156,6 +1159,7 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
                                    std::span<const double> coordinates,
                                    const CoordinateOptions& options,
                                    InternalCoordinates& coordinatesOut, std::string& message) {
+  return detail::GuardAllocation(&message, [&]() -> Status {
   message.clear();
   std::size_t atomCount = atomicNumbers.size();
   if (atomCount == 0 && (options.cartesian || !options.bonds.empty()) &&
@@ -1537,6 +1541,7 @@ Status InternalCoordinates::Create(std::span<const int> atomicNumbers,
   coordinatesOut.rotationReferences_ = std::move(rotationReferences);
   coordinatesOut.referenceGeneration_ += 1;
   return Status::kOk;
+  });
 }
 
 std::uint64_t InternalCoordinates::ReferenceGeneration() const noexcept {
@@ -1577,138 +1582,204 @@ bool InternalCoordinates::NeedsRebuild(std::span<const double> coordinates) cons
   return false;
 }
 
+Status InternalCoordinates::SecondDerivative(std::size_t primitive,
+                                             std::span<const double> coordinates,
+                                             std::vector<double>& second,
+                                             std::string& message) const {
+  second.clear();
+  const Status status = detail::GuardAllocation(&message, [&]() -> Status {
+    const std::size_t dimension = coordinates.size();
+    second.assign(dimension * dimension, 0.0);
+    const Primitive& kind = primitives_[primitive];
+    if (kind.kind == PrimitiveKind::kRotation) {
+      std::vector<double> local;
+      RotationSecondDerivative(kind, rigidAtoms_[primitive], rotationReferences_[primitive],
+                               coordinates, local);
+      const auto& atoms = rigidAtoms_[primitive];
+      for (std::size_t p = 0; p < atoms.size(); ++p) {
+        for (std::size_t a = 0; a < 3; ++a) {
+          for (std::size_t q = 0; q < atoms.size(); ++q) {
+            for (std::size_t b = 0; b < 3; ++b) {
+              second[(3 * atoms[p] + a) * dimension + 3 * atoms[q] + b] =
+                  local[(3 * p + a) * 3 * atoms.size() + 3 * q + b];
+            }
+          }
+        }
+      }
+      return Status::kOk;
+    }
+    if (kind.kind == PrimitiveKind::kBond || kind.kind == PrimitiveKind::kInterFragmentBond ||
+        kind.kind == PrimitiveKind::kAngle || kind.kind == PrimitiveKind::kLinearBendX ||
+        kind.kind == PrimitiveKind::kLinearBendY || kind.kind == PrimitiveKind::kDihedral) {
+      const Dual2 dual = DualPrimitiveValue(kind, coordinates);
+      std::size_t used = 2;
+      if (kind.kind == PrimitiveKind::kAngle || kind.kind == PrimitiveKind::kLinearBendX ||
+          kind.kind == PrimitiveKind::kLinearBendY) {
+        used = 3;
+      } else if (kind.kind == PrimitiveKind::kDihedral) {
+        used = 4;
+      }
+      for (std::size_t p = 0; p < used; ++p) {
+        for (std::size_t a = 0; a < 3; ++a) {
+          for (std::size_t q = 0; q < used; ++q) {
+            for (std::size_t b = 0; b < 3; ++b) {
+              second[(3 * kind.atoms[p] + a) * dimension + 3 * kind.atoms[q] + b] =
+                  dual.hessian[(3 * p + a) * 12 + 3 * q + b];
+            }
+          }
+        }
+      }
+      return Status::kOk;
+    }
+    if (kind.kind == PrimitiveKind::kLinearRotation) {
+      // d2(e . u)/dr2 = -[(e.u)(I - u uT) + u wT + w uT]/r^2 with w = e - u(e.u),
+      // for r = x_first - x_second; the end atoms carry the signs.
+      const std::size_t first = kind.atoms[1];
+      const std::size_t secondAtom = kind.atoms[2];
+      const Vec3 e{{kind.reference[0], kind.reference[1], kind.reference[2]}};
+      const UnitVector axis = Unit(Displacement(coordinates, first, secondAtom));
+      const double projection = Dot(e, axis.direction);
+      const Vec3 w = Subtract(e, Scale(axis.direction, projection));
+      std::array<std::array<double, 3>, 3> m{};
+      for (std::size_t a = 0; a < 3; ++a) {
+        for (std::size_t b = 0; b < 3; ++b) {
+          const double identity = a == b ? 1.0 : 0.0;
+          m[a][b] = -kind.weight *
+                    (projection * (identity - axis.direction.value[a] * axis.direction.value[b]) +
+                     axis.direction.value[a] * w.value[b] + w.value[a] * axis.direction.value[b]) /
+                    (axis.length * axis.length);
+        }
+      }
+      const std::size_t ends[2] = {first, secondAtom};
+      for (std::size_t p = 0; p < 2; ++p) {
+        for (std::size_t q = 0; q < 2; ++q) {
+          const double sign = p == q ? 1.0 : -1.0;
+          for (std::size_t a = 0; a < 3; ++a) {
+            for (std::size_t b = 0; b < 3; ++b) {
+              second[(3 * ends[p] + a) * dimension + 3 * ends[q] + b] = sign * m[a][b];
+            }
+          }
+        }
+      }
+      return Status::kOk;
+    }
+    return Status::kOk;
+  });
+  if (status != Status::kOk) {
+    second.clear();
+  }
+  return status;
+}
+
 std::vector<double> InternalCoordinates::SecondDerivative(std::size_t primitive,
                                                          std::span<const double> coordinates) const {
-  const std::size_t dimension = coordinates.size();
-  std::vector<double> second(dimension * dimension, 0.0);
-  const Primitive& kind = primitives_[primitive];
-  if (kind.kind == PrimitiveKind::kRotation) {
-    std::vector<double> local;
-    RotationSecondDerivative(kind, rigidAtoms_[primitive], rotationReferences_[primitive],
-                             coordinates, local);
-    const auto& atoms = rigidAtoms_[primitive];
-    for (std::size_t p = 0; p < atoms.size(); ++p) {
-      for (std::size_t a = 0; a < 3; ++a) {
-        for (std::size_t q = 0; q < atoms.size(); ++q) {
-          for (std::size_t b = 0; b < 3; ++b) {
-            second[(3 * atoms[p] + a) * dimension + 3 * atoms[q] + b] =
-                local[(3 * p + a) * 3 * atoms.size() + 3 * q + b];
-          }
-        }
-      }
-    }
-    return second;
-  }
-  if (kind.kind == PrimitiveKind::kBond || kind.kind == PrimitiveKind::kInterFragmentBond ||
-      kind.kind == PrimitiveKind::kAngle || kind.kind == PrimitiveKind::kLinearBendX ||
-      kind.kind == PrimitiveKind::kLinearBendY || kind.kind == PrimitiveKind::kDihedral) {
-    const Dual2 dual = DualPrimitiveValue(kind, coordinates);
-    std::size_t used = 2;
-    if (kind.kind == PrimitiveKind::kAngle || kind.kind == PrimitiveKind::kLinearBendX ||
-        kind.kind == PrimitiveKind::kLinearBendY) {
-      used = 3;
-    } else if (kind.kind == PrimitiveKind::kDihedral) {
-      used = 4;
-    }
-    for (std::size_t p = 0; p < used; ++p) {
-      for (std::size_t a = 0; a < 3; ++a) {
-        for (std::size_t q = 0; q < used; ++q) {
-          for (std::size_t b = 0; b < 3; ++b) {
-            second[(3 * kind.atoms[p] + a) * dimension + 3 * kind.atoms[q] + b] =
-                dual.hessian[(3 * p + a) * 12 + 3 * q + b];
-          }
-        }
-      }
-    }
-    return second;
-  }
-  if (kind.kind == PrimitiveKind::kLinearRotation) {
-    // d2(e . u)/dr2 = -[(e.u)(I - u uT) + u wT + w uT]/r^2 with w = e - u(e.u),
-    // for r = x_first - x_second; the end atoms carry the signs.
-    const std::size_t first = kind.atoms[1];
-    const std::size_t secondAtom = kind.atoms[2];
-    const Vec3 e{{kind.reference[0], kind.reference[1], kind.reference[2]}};
-    const UnitVector axis = Unit(Displacement(coordinates, first, secondAtom));
-    const double projection = Dot(e, axis.direction);
-    const Vec3 w = Subtract(e, Scale(axis.direction, projection));
-    std::array<std::array<double, 3>, 3> m{};
-    for (std::size_t a = 0; a < 3; ++a) {
-      for (std::size_t b = 0; b < 3; ++b) {
-        const double identity = a == b ? 1.0 : 0.0;
-        m[a][b] = -kind.weight *
-                  (projection * (identity - axis.direction.value[a] * axis.direction.value[b]) +
-                   axis.direction.value[a] * w.value[b] + w.value[a] * axis.direction.value[b]) /
-                  (axis.length * axis.length);
-      }
-    }
-    const std::size_t ends[2] = {first, secondAtom};
-    for (std::size_t p = 0; p < 2; ++p) {
-      for (std::size_t q = 0; q < 2; ++q) {
-        const double sign = p == q ? 1.0 : -1.0;
-        for (std::size_t a = 0; a < 3; ++a) {
-          for (std::size_t b = 0; b < 3; ++b) {
-            second[(3 * ends[p] + a) * dimension + 3 * ends[q] + b] = sign * m[a][b];
-          }
-        }
-      }
-    }
-    return second;
+  std::vector<double> second;
+  std::string message;
+  if (SecondDerivative(primitive, coordinates, second, message) != Status::kOk) {
+    return {};
   }
   return second;
 }
 
 void InternalCoordinates::RefreshReferences(std::span<const double> coordinates) {
-  referenceGeneration_ += 1;
-  for (std::size_t r = 0; r < primitives_.size(); ++r) {
-    if (primitives_[r].kind != PrimitiveKind::kRotation) {
-      continue;
-    }
-    std::vector<double>& reference = rotationReferences_[r];
-    const auto& atoms = rigidAtoms_[r];
-    const std::size_t n = atoms.size();
-    reference.assign(3 * n, 0.0);
-    std::array<double, 3> centroid{0.0, 0.0, 0.0};
-    for (std::size_t i = 0; i < n; ++i) {
-      for (std::size_t d = 0; d < 3; ++d) {
-        reference[3 * i + d] = coordinates[3 * atoms[i] + d];
-        centroid[d] += reference[3 * i + d] / static_cast<double>(n);
+  std::string message;
+  (void)RefreshReferences(coordinates, message);
+}
+
+Status InternalCoordinates::RefreshReferences(std::span<const double> coordinates,
+                                              std::string& message) {
+  return detail::GuardAllocation(&message, [&]() -> Status {
+    for (std::size_t r = 0; r < primitives_.size(); ++r) {
+      if (primitives_[r].kind != PrimitiveKind::kRotation) {
+        continue;
+      }
+      std::vector<double>& reference = rotationReferences_[r];
+      const auto& atoms = rigidAtoms_[r];
+      const std::size_t n = atoms.size();
+      if (reference.size() != 3 * n) {
+        reference.assign(3 * n, 0.0);
+      }
+      std::array<double, 3> centroid{0.0, 0.0, 0.0};
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t d = 0; d < 3; ++d) {
+          reference[3 * i + d] = coordinates[3 * atoms[i] + d];
+          centroid[d] += reference[3 * i + d] / static_cast<double>(n);
+        }
+      }
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t d = 0; d < 3; ++d) {
+          reference[3 * i + d] -= centroid[d];
+        }
       }
     }
-    for (std::size_t i = 0; i < n; ++i) {
-      for (std::size_t d = 0; d < 3; ++d) {
-        reference[3 * i + d] -= centroid[d];
-      }
-    }
-  }
+    referenceGeneration_ += 1;
+    return Status::kOk;
+  });
 }
 
 std::span<const Primitive> InternalCoordinates::Primitives() const noexcept {
   return primitives_;
 }
 
+Status InternalCoordinates::Values(std::span<const double> coordinates,
+                                   std::vector<double>& values, std::string& message) const {
+  values.clear();
+  const Status status = detail::GuardAllocation(&message, [&]() -> Status {
+    values.assign(primitives_.size(), 0.0);
+    for (std::size_t r = 0; r < primitives_.size(); ++r) {
+      values[r] = PrimitiveValue(primitives_[r], coordinates, rigidAtoms_[r],
+                                 rotationReferences_[r]);
+    }
+    return Status::kOk;
+  });
+  if (status != Status::kOk) {
+    values.clear();
+  }
+  return status;
+}
+
 std::vector<double> InternalCoordinates::Values(std::span<const double> coordinates) const {
-  std::vector<double> values(primitives_.size(), 0.0);
-  for (std::size_t r = 0; r < primitives_.size(); ++r) {
-    values[r] = PrimitiveValue(primitives_[r], coordinates, rigidAtoms_[r],
-                               rotationReferences_[r]);
+  std::vector<double> values;
+  std::string message;
+  if (Values(coordinates, values, message) != Status::kOk) {
+    return {};
   }
   return values;
 }
 
+Status InternalCoordinates::Difference(std::span<const double> to, std::span<const double> from,
+                                       std::vector<double>& difference,
+                                       std::string& message) const {
+  difference.clear();
+  const Status status = detail::GuardAllocation(&message, [&]() -> Status {
+    difference.assign(to.size(), 0.0);
+    for (std::size_t r = 0; r < difference.size(); ++r) {
+      difference[r] = to[r] - from[r];
+      if (primitives_[r].kind == PrimitiveKind::kDihedral) {
+        difference[r] = std::remainder(difference[r], 2.0 * std::numbers::pi);
+      }
+    }
+    return Status::kOk;
+  });
+  if (status != Status::kOk) {
+    difference.clear();
+  }
+  return status;
+}
+
 std::vector<double> InternalCoordinates::Difference(std::span<const double> to,
                                                     std::span<const double> from) const {
-  std::vector<double> difference(to.size(), 0.0);
-  for (std::size_t r = 0; r < difference.size(); ++r) {
-    difference[r] = to[r] - from[r];
-    if (primitives_[r].kind == PrimitiveKind::kDihedral) {
-      difference[r] = std::remainder(difference[r], 2.0 * std::numbers::pi);
-    }
+  std::vector<double> difference;
+  std::string message;
+  if (Difference(to, from, difference, message) != Status::kOk) {
+    return {};
   }
   return difference;
 }
 
 Status InternalCoordinates::Metric(std::span<const double> coordinates, InternalMetric& metric,
                                    std::string& message, MetricRoute route) const {
+  return detail::GuardAllocation(&message, [&]() -> Status {
   metric = InternalMetric{};
   for (double value : coordinates) {
     if (!std::isfinite(value)) {
@@ -1723,109 +1794,173 @@ Status InternalCoordinates::Metric(std::span<const double> coordinates, Internal
   const std::vector<double> b =
       WilsonB(primitives_, coordinates, rigidAtoms_, rotationReferences_);
   return ComputeMetric(b, coordinates.size(), metric, message, route);
+  });
+}
+
+Status InternalCoordinates::ToInternalGradient(const InternalMetric& metric,
+                                               std::span<const double> cartesianGradient,
+                                               std::vector<double>& internalGradient,
+                                               std::string& message) const {
+  internalGradient.clear();
+  const Status status = detail::GuardAllocation(&message, [&]() -> Status {
+    const std::size_t n = primitives_.size();
+    internalGradient.assign(n, 0.0);
+    const std::size_t active = metric.activeCount;
+    const std::size_t dimension = cartesianGradient.size();
+    if (n == 0 || active == 0) {
+      return Status::kOk;
+    }
+    // g_q = B C^+ g_x = B (V Lambda^-1 V^T g_x).
+    std::vector<double> scaled(active, 0.0);
+    for (std::size_t k = 0; k < active; ++k) {
+      double sum = 0.0;
+      for (std::size_t d = 0; d < dimension; ++d) {
+        sum += metric.cartesianBasis[d * active + k] * cartesianGradient[d];
+      }
+      scaled[k] = sum / metric.eigenvalues[k];
+    }
+    std::vector<double> covector(dimension, 0.0);
+    for (std::size_t d = 0; d < dimension; ++d) {
+      double sum = 0.0;
+      for (std::size_t k = 0; k < active; ++k) {
+        sum += metric.cartesianBasis[d * active + k] * scaled[k];
+      }
+      covector[d] = sum;
+    }
+    for (std::size_t r = 0; r < n; ++r) {
+      double sum = 0.0;
+      for (std::size_t d = 0; d < dimension; ++d) {
+        sum += metric.wilsonB[r * dimension + d] * covector[d];
+      }
+      internalGradient[r] = sum;
+    }
+    return Status::kOk;
+  });
+  if (status != Status::kOk) {
+    internalGradient.clear();
+  }
+  return status;
 }
 
 std::vector<double> InternalCoordinates::ToInternalGradient(
     const InternalMetric& metric, std::span<const double> cartesianGradient) const {
-  const std::size_t n = primitives_.size();
-  std::vector<double> internalGradient(n, 0.0);
-  const std::size_t active = metric.activeCount;
-  const std::size_t dimension = cartesianGradient.size();
-  if (n == 0 || active == 0) {
-    return internalGradient;
-  }
-  // g_q = B C^+ g_x = B (V Lambda^-1 V^T g_x).
-  std::vector<double> scaled(active, 0.0);
-  for (std::size_t k = 0; k < active; ++k) {
-    double sum = 0.0;
-    for (std::size_t d = 0; d < dimension; ++d) {
-      sum += metric.cartesianBasis[d * active + k] * cartesianGradient[d];
-    }
-    scaled[k] = sum / metric.eigenvalues[k];
-  }
-  std::vector<double> covector(dimension, 0.0);
-  for (std::size_t d = 0; d < dimension; ++d) {
-    double sum = 0.0;
-    for (std::size_t k = 0; k < active; ++k) {
-      sum += metric.cartesianBasis[d * active + k] * scaled[k];
-    }
-    covector[d] = sum;
-  }
-  for (std::size_t r = 0; r < n; ++r) {
-    double sum = 0.0;
-    for (std::size_t d = 0; d < dimension; ++d) {
-      sum += metric.wilsonB[r * dimension + d] * covector[d];
-    }
-    internalGradient[r] = sum;
+  std::vector<double> internalGradient;
+  std::string message;
+  if (ToInternalGradient(metric, cartesianGradient, internalGradient, message) != Status::kOk) {
+    return {};
   }
   return internalGradient;
 }
 
+Status InternalCoordinates::ToDelocalisedGradient(const InternalMetric& metric,
+                                                 std::span<const double> cartesianGradient,
+                                                 std::vector<double>& gradient,
+                                                 std::string& message) const {
+  gradient.clear();
+  const Status status = detail::GuardAllocation(&message, [&]() -> Status {
+    const std::size_t n = primitives_.size();
+    const std::size_t active = metric.activeCount;
+    gradient.assign(active, 0.0);
+    if (n == 0 || active == 0 ||
+        cartesianGradient.size() != metric.cartesianBasis.size() / active) {
+      return Status::kOk;
+    }
+    // U^T g_q with the stored U: the C route re-orthogonalises U by
+    // CholeskyQR, so the raw Lambda^-1/2 V^T g_x is not the gradient in the
+    // basis the step uses.
+    std::vector<double> internalGradient;
+    const Status inner =
+        ToInternalGradient(metric, cartesianGradient, internalGradient, message);
+    if (inner != Status::kOk) {
+      return inner;
+    }
+    for (std::size_t k = 0; k < active; ++k) {
+      double sum = 0.0;
+      for (std::size_t r = 0; r < n; ++r) {
+        sum += metric.delocalised[r * active + k] * internalGradient[r];
+      }
+      gradient[k] = sum;
+    }
+    return Status::kOk;
+  });
+  if (status != Status::kOk) {
+    gradient.clear();
+  }
+  return status;
+}
+
 std::vector<double> InternalCoordinates::ToDelocalisedGradient(
     const InternalMetric& metric, std::span<const double> cartesianGradient) const {
-  const std::size_t n = primitives_.size();
-  const std::size_t active = metric.activeCount;
-  std::vector<double> gradient(active, 0.0);
-  if (n == 0 || active == 0 || cartesianGradient.size() != metric.cartesianBasis.size() / active) {
-    return gradient;
-  }
-  // U^T g_q with the stored U: the C route re-orthonormalises U by
-  // CholeskyQR, so the raw Lambda^-1/2 V^T g_x is not the gradient in the
-  // basis the step uses.
-  const std::vector<double> internalGradient = ToInternalGradient(metric, cartesianGradient);
-  for (std::size_t k = 0; k < active; ++k) {
-    double sum = 0.0;
-    for (std::size_t r = 0; r < n; ++r) {
-      sum += metric.delocalised[r * active + k] * internalGradient[r];
-    }
-    gradient[k] = sum;
+  std::vector<double> gradient;
+  std::string message;
+  if (ToDelocalisedGradient(metric, cartesianGradient, gradient, message) != Status::kOk) {
+    return {};
   }
   return gradient;
 }
 
+Status InternalCoordinates::ApplyGeneralisedInverse(const InternalMetric& metric,
+                                                    std::span<const double> vector,
+                                                    std::vector<double>& result,
+                                                    std::string& message) const {
+  result.clear();
+  const Status status = detail::GuardAllocation(&message, [&]() -> Status {
+    const std::size_t n = primitives_.size();
+    const std::size_t active = metric.activeCount;
+    result.assign(n, 0.0);
+    if (n == 0 || active == 0 || vector.size() != n) {
+      return Status::kOk;
+    }
+    const std::size_t dimension = metric.cartesianBasis.size() / active;
+    // w = B^T v, then G^- v = B (V Lambda^-2 V^T w).
+    std::vector<double> w(dimension, 0.0);
+    for (std::size_t r = 0; r < n; ++r) {
+      const double value = vector[r];
+      if (value == 0.0) {
+        continue;
+      }
+      for (std::size_t d = 0; d < dimension; ++d) {
+        w[d] += metric.wilsonB[r * dimension + d] * value;
+      }
+    }
+    std::vector<double> scaled(active, 0.0);
+    for (std::size_t k = 0; k < active; ++k) {
+      double sum = 0.0;
+      for (std::size_t d = 0; d < dimension; ++d) {
+        sum += metric.cartesianBasis[d * active + k] * w[d];
+      }
+      const double lambda = metric.eigenvalues[k];
+      scaled[k] = sum / (lambda * lambda);
+    }
+    std::vector<double> covector(dimension, 0.0);
+    for (std::size_t d = 0; d < dimension; ++d) {
+      double sum = 0.0;
+      for (std::size_t k = 0; k < active; ++k) {
+        sum += metric.cartesianBasis[d * active + k] * scaled[k];
+      }
+      covector[d] = sum;
+    }
+    for (std::size_t r = 0; r < n; ++r) {
+      double sum = 0.0;
+      for (std::size_t d = 0; d < dimension; ++d) {
+        sum += metric.wilsonB[r * dimension + d] * covector[d];
+      }
+      result[r] = sum;
+    }
+    return Status::kOk;
+  });
+  if (status != Status::kOk) {
+    result.clear();
+  }
+  return status;
+}
+
 std::vector<double> InternalCoordinates::ApplyGeneralisedInverse(
     const InternalMetric& metric, std::span<const double> vector) const {
-  const std::size_t n = primitives_.size();
-  const std::size_t active = metric.activeCount;
-  std::vector<double> result(n, 0.0);
-  if (n == 0 || active == 0 || vector.size() != n) {
-    return result;
-  }
-  const std::size_t dimension = metric.cartesianBasis.size() / active;
-  // w = B^T v, then G^- v = B (V Lambda^-2 V^T w).
-  std::vector<double> w(dimension, 0.0);
-  for (std::size_t r = 0; r < n; ++r) {
-    const double value = vector[r];
-    if (value == 0.0) {
-      continue;
-    }
-    for (std::size_t d = 0; d < dimension; ++d) {
-      w[d] += metric.wilsonB[r * dimension + d] * value;
-    }
-  }
-  std::vector<double> scaled(active, 0.0);
-  for (std::size_t k = 0; k < active; ++k) {
-    double sum = 0.0;
-    for (std::size_t d = 0; d < dimension; ++d) {
-      sum += metric.cartesianBasis[d * active + k] * w[d];
-    }
-    const double lambda = metric.eigenvalues[k];
-    scaled[k] = sum / (lambda * lambda);
-  }
-  std::vector<double> covector(dimension, 0.0);
-  for (std::size_t d = 0; d < dimension; ++d) {
-    double sum = 0.0;
-    for (std::size_t k = 0; k < active; ++k) {
-      sum += metric.cartesianBasis[d * active + k] * scaled[k];
-    }
-    covector[d] = sum;
-  }
-  for (std::size_t r = 0; r < n; ++r) {
-    double sum = 0.0;
-    for (std::size_t d = 0; d < dimension; ++d) {
-      sum += metric.wilsonB[r * dimension + d] * covector[d];
-    }
-    result[r] = sum;
+  std::vector<double> result;
+  std::string message;
+  if (ApplyGeneralisedInverse(metric, vector, result, message) != Status::kOk) {
+    return {};
   }
   return result;
 }
@@ -1834,6 +1969,7 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
                                           std::span<const double> internalStep,
                                           BackTransformReport& report, std::vector<double>& out,
                                           std::string& message) const {
+  return detail::GuardAllocation(&message, [&]() -> Status {
   report = BackTransformReport{};
   out.clear();
   InternalMetric startMetric;
@@ -1843,6 +1979,7 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
   }
   InternalMetric outMetric;
   return BackTransform(coordinates, internalStep, startMetric, report, out, outMetric, message);
+  });
 }
 
 Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
@@ -1850,6 +1987,7 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
                                           const InternalMetric& startMetric,
                                           BackTransformReport& report, std::vector<double>& out,
                                           InternalMetric& outMetric, std::string& message) const {
+  return detail::GuardAllocation(&message, [&]() -> Status {
   const std::size_t n = primitives_.size();
   const std::size_t dimension = coordinates.size();
   report = BackTransformReport{};
@@ -2046,6 +2184,7 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
   out = std::move(firstOrder);
   outMetric = std::move(firstMetric);
   return Status::kOk;
+  });
 }
 
 }  // namespace procrustics

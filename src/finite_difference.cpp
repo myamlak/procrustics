@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "allocation_guard.hpp"
+
 namespace procrustics {
 
 FiniteDifferenceSurface::FiniteDifferenceSurface(Surface& inner, double step)
@@ -18,6 +20,7 @@ double FiniteDifferenceSurface::Step() const noexcept { return _step; }
 
 Status FiniteDifferenceSurface::Evaluate(std::span<const double> coordinates, Request request,
                                          SurfacePoint& point, std::string& message) {
+  return detail::GuardAllocation(&message, [&]() -> Status {
   if (_step <= 0.0) {
     message = "finite-difference surface: the step must be positive";
     return Status::kInvalidArgument;
@@ -116,6 +119,7 @@ Status FiniteDifferenceSurface::Evaluate(std::span<const double> coordinates, Re
     point.fulfilled = point.fulfilled | Request::kGradient;
   }
   return Status::kOk;
+  });
 }
 
 }  // namespace procrustics

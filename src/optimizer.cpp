@@ -16,6 +16,7 @@
 
 #include "procrustics/coordinates.hpp"
 #include "procrustics/finite_difference.hpp"
+#include "allocation_guard.hpp"
 #include "symmetric_eigen.hpp"
 
 namespace procrustics {
@@ -3410,10 +3411,12 @@ OptimizationResult OptimizeCore(Surface& surface, std::span<const double> start,
 
 OptimizationResult Optimize(Surface& surface, std::span<const double> start,
                             std::span<const int> atomicNumbers, const OptimizerOptions& options) {
+  return detail::GuardAllocation(nullptr, [&]() {
   std::vector<double> startReference(start.begin(), start.end());
   OptimizationResult result = OptimizeCore(surface, start, atomicNumbers, options, startReference);
   FillFinalFrame(result.coordinates, startReference, result);
   return result;
+  });
 }
 
 }  // namespace procrustics

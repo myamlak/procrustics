@@ -7,6 +7,8 @@
 #include <utility>
 #include <vector>
 
+#include "allocation_guard.hpp"
+
 namespace procrustics {
 
 namespace {
@@ -43,6 +45,7 @@ RootFollowingResult FollowRoot(std::span<const double> previous,
                                std::size_t candidateCount,
                                std::span<const double> overlapMetric,
                                RootFollowingOptions options) {
+  return detail::GuardAllocation(nullptr, [&]() {
   const std::size_t dimension = previous.size();
   if (dimension == 0 || candidateCount == 0 ||
       candidates.size() % candidateCount != 0 ||
@@ -203,6 +206,7 @@ RootFollowingResult FollowRoot(std::span<const double> previous,
                      " is below the threshold " + std::to_string(options.overlapThreshold);
   }
   return result;
+  });
 }
 
 }  // namespace procrustics

@@ -14,6 +14,8 @@ const char* StatusName(Status status) noexcept {
       return "surface failed";
     case Status::kUnsupported:
       return "unsupported";
+    case Status::kAllocationFailure:
+      return "allocation failed";
   }
   return "unknown";
 }
@@ -62,6 +64,8 @@ const char* ReasonId(Reason reason) noexcept {
       return "procrustics.v1.vpt2.degenerate-modes";
     case Reason::kRootLost:
       return "procrustics.v1.root.lost";
+    case Reason::kAllocationFailure:
+      return "procrustics.v1.memory.allocation-failure";
   }
   return "";
 }
@@ -75,6 +79,8 @@ Status StatusOf(Reason reason) noexcept {
     case Reason::kEigenFailure:
     case Reason::kRootLost:
       return Status::kNotConverged;
+    case Reason::kAllocationFailure:
+      return Status::kAllocationFailure;
     case Reason::kGradientInconsistent:
     case Reason::kSurfaceNotConverged:
     case Reason::kSurfaceError:

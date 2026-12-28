@@ -10,11 +10,13 @@ namespace procrustics {
 
 /// The outcome of one library call.
 ///
-/// Errors are values: no function in this library throws across its boundary,
-/// and a failure carries its explanation in the message the caller supplies
-/// beside the status. A surface translates its own error codes into these
-/// values at its own boundary, so the library never shares an error type with
-/// a caller.
+/// Errors are values: no function in this library throws across its boundary.
+/// Allocation failures (std::bad_alloc and std::length_error) are caught at
+/// every public boundary and reported as Status::kAllocationFailure, with an
+/// "out of memory" message where a message is supplied. Other failures carry
+/// their explanation in the caller-supplied message beside the status. A
+/// surface translates its own error codes into these values at its own
+/// boundary, so the library never shares an error type with a caller.
 /// \ingroup procrustics-core
 enum class Status : std::uint8_t {
   /// The call did what was asked. What a surface actually produced is stated
@@ -36,6 +38,9 @@ enum class Status : std::uint8_t {
   /// it does not serve, or asking for an element, coordinate set or
   /// operation this release does not support.
   kUnsupported,
+  /// An allocation failed while carrying out the call: std::bad_alloc or
+  /// std::length_error was caught at the public boundary.
+  kAllocationFailure,
 };
 
 /// A static human-readable name for a status, for records and messages.
@@ -124,6 +129,7 @@ enum class Reason : std::uint16_t {
   kVpt2NotMinimum = 18, ///< VPT2 was asked for a geometry with an imaginary mode.
   kVpt2DegenerateModes = 19, ///< VPT2 was asked for degenerate vibrational modes.
   kRootLost = 20, ///< Root following found no candidate above the overlap threshold.
+  kAllocationFailure = 21, ///< An allocation failed while carrying out the call.
 };
 
 /// The stable id of a reason: procrustics.v1.\<area>.\<name>, or an empty string
@@ -135,7 +141,7 @@ enum class Reason : std::uint16_t {
 
 /// The table version the ids belong to.
 /// \ingroup procrustics-optimizer
-inline constexpr std::uint32_t kReasonTableVersion = 4;
+inline constexpr std::uint32_t kReasonTableVersion = 5;
 
 /// The Status class a reason reports.
 /// \param reason The reason.

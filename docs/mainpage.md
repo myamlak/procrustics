@@ -82,10 +82,11 @@ Cartesian coordinates are in Bohr, atom-major: entry `3*i + d` is direction
 in Hartree/Bohr² (row-major), masses in u, distances in Bohr, angles in radians
 and frequencies in cm⁻¹.
 
-Errors are values: no function throws across the library boundary. Fallible
-calls return a `Status`, or a result struct that carries one, and write an
-explanation into the caller's message; result objects also carry a `Reason`,
-with a stable id from `ReasonId()`.
+Errors are values: no function throws across the library boundary. Allocation
+failures are caught at every public entry point and reported as
+`Status::kAllocationFailure`. Fallible calls return a `Status`, or a result
+struct that carries one, and write an explanation into the caller's message;
+result objects also carry a `Reason`, with a stable id from `ReasonId()`.
 
 ## API groups
 
