@@ -111,6 +111,19 @@ struct CoordinateOptions {
   std::span<const RequiredPrimitive> required{};
 };
 
+/// How a back-transformation ended.
+/// \ingroup procrustics-coordinates
+enum class BackTransformOutcome : std::uint8_t {
+  /// A fresh projected residual reached below 1e-10.
+  kConverged = 0,
+  /// No fresh point reached 1e-10, but the best candidate (the start
+  /// geometry or a fresh-evaluated iterate) had projected residual below
+  /// 1e-6; the returned geometry is that best candidate.
+  kAcceptedAboveTolerance = 1,
+  /// No candidate reached 1e-6; the first-order step was returned instead.
+  kFirstOrderFallback = 2,
+};
+
 /// What one back-transformation did.
 /// \ingroup procrustics-coordinates
 struct BackTransformReport {
@@ -128,8 +141,11 @@ struct BackTransformReport {
   double projectedResidual = 0.0;
   /// The raw residual ||q(x) - q_target|| at the returned geometry.
   double rawResidual = 0.0;
-  /// True when the iteration did not converge and the first-order step was
-  /// taken instead; the caller should treat the step as approximate.
+  /// How the iteration ended; agrees with fellBackToFirstOrder and the
+  /// residuals above.
+  BackTransformOutcome outcome = BackTransformOutcome::kConverged;
+  /// True when outcome is kFirstOrderFallback: the first-order step was taken
+  /// instead of a converged or accepted point; treat it as approximate.
   bool fellBackToFirstOrder = false;
   /// True when the start metric or any fresh metric inside the iteration had
   /// an eigenvalue within (1 +/- 1e-6) of the rank cut.
@@ -451,8 +467,11 @@ class InternalCoordinates {
   /// iteration x_{k+1} = x_k + C^+ B^T (q_target - q(x_k)), started from the
   /// metric at the start geometry and refactored when the frozen projected
   /// residual stalls, falls below the tolerance, or has run three frozen
-  /// moves; every acceptance is decided by a fresh metric and the projected
-  /// residual drives below 1e-10 or the fallback rule fires.
+  /// moves. Every acceptance is decided by a fresh metric: the outcome is
+  /// kConverged when the fresh projected residual is below 1e-10,
+  /// kAcceptedAboveTolerance when the best candidate (the start geometry or
+  /// a fresh-evaluated iterate) is below 1e-6 without reaching 1e-10, and
+  /// kFirstOrderFallback when no candidate is below 1e-6.
   /// \param coordinates The geometry the step starts from, 3N values.
   /// \param internalStep The desired internal displacement, nPrim values.
   /// \param report Receives the counters and both residuals.

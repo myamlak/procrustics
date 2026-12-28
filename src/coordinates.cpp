@@ -2211,8 +2211,10 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
   bool havePreviousRho = false;
   double previousRho = 0.0;
   std::vector<double> residual = Difference(target, Values(current));
-  // The starting geometry is a fallback candidate from the outset: its
-  // metric is supplied, so its projected residual costs no fresh build.
+  // The starting geometry is a candidate from the outset: its metric is
+  // supplied, so its projected residual costs no fresh build. The outcome
+  // records whether acceptance reached the 1e-10 target or only the 1e-6
+  // ceiling, and whether the first-order fallback was needed.
   std::vector<double> bestPoint = current;
   InternalMetric bestMetric = startMetric;
   double bestResidual = frozenStep(startMetric, residual).projectedNorm;
@@ -2244,6 +2246,7 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
         report.refactors = freshCount > 0 ? freshCount - 1 : 0;
         report.projectedResidual = rhoTrue;
         report.rawResidual = rawNorm;
+        report.outcome = BackTransformOutcome::kConverged;
         report.fellBackToFirstOrder = false;
         out = std::move(current);
         outMetric = std::move(fresh);
@@ -2288,16 +2291,23 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
   report.rawResidual = bestRawResidual;
   report.projectedResidual = bestResidual;
   if (bestResidual < kFallbackResidualCeiling) {
+    report.outcome = bestResidual < kBackTransformTolerance
+                         ? BackTransformOutcome::kConverged
+                         : BackTransformOutcome::kAcceptedAboveTolerance;
     report.fellBackToFirstOrder = false;
     out = std::move(bestPoint);
     outMetric = std::move(bestMetric);
     return Status::kOk;
   }
+  report.outcome = BackTransformOutcome::kFirstOrderFallback;
   report.fellBackToFirstOrder = true;
   if (firstOrder.empty()) {
     firstOrder.assign(coordinates.begin(), coordinates.end());
     out = std::move(firstOrder);
     outMetric = startMetric;
+    const std::vector<double> returnedResidual = Difference(target, Values(out));
+    report.rawResidual = rawNormOf(returnedResidual);
+    report.projectedResidual = frozenStep(outMetric, returnedResidual).projectedNorm;
     return Status::kOk;
   }
   InternalMetric firstMetric;
@@ -2308,6 +2318,9 @@ Status InternalCoordinates::BackTransform(std::span<const double> coordinates,
   report.nearCut = report.nearCut || firstMetric.nearCut;
   report.iterations = freshCount + 1;
   report.refactors = report.iterations - 1;
+  const std::vector<double> returnedResidual = Difference(target, Values(firstOrder));
+  report.rawResidual = rawNormOf(returnedResidual);
+  report.projectedResidual = frozenStep(firstMetric, returnedResidual).projectedNorm;
   out = std::move(firstOrder);
   outMetric = std::move(firstMetric);
   return Status::kOk;
