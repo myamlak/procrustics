@@ -5,7 +5,6 @@
 #include <string>
 #include <vector>
 
-#include "procrustics/optimizer.hpp"
 #include "procrustics/status.hpp"
 
 /// \file

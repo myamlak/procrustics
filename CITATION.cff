@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: procrustics
+version: 0.15.0
+authors:
+  - family-names: Makowski
+    given-names: Marcin
+license: BSD-3-Clause
+repository-code: "https://github.com/myamlak/procrustics"
+abstract: >-
+  A standalone C++23 library for molecular geometry optimisation: redundant
+  and translation-rotation internal coordinates, restricted-step and L-BFGS
+  minimisation, constraints and symmetry, transition-state searches,
+  finite-difference Hessians, harmonic and anharmonic vibrational analysis,
+  thermochemistry and excited-state root following.

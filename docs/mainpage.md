@@ -55,8 +55,9 @@ if (result.status != procrustics::Status::kOk) {
 @ref procrustics-core — status, request masks and the `Surface` interface.
 
 @ref procrustics-coordinates — redundant and translation-rotation internal
-coordinates, the Wilson B matrix, the metric, the back-transformation and
-analytic second derivatives.
+coordinates (the default TRIC set follows L.-P. Wang and C. Song, J. Chem.
+Phys. 144, 214108 (2016), doi:10.1063/1.4952956), the Wilson B matrix, the
+metric, the back-transformation and analytic second derivatives.
 
 @ref procrustics-optimizer — `Optimize`: RFO minimisation and transition-state
 searches in TRIC, redundant-internal or Cartesian coordinates, Cartesian
