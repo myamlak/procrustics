@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "allocation_guard.hpp"
 #include "symmetric_eigen.hpp"
 
 namespace procrustics {
@@ -435,6 +436,7 @@ std::vector<std::uint32_t> SortedKey(std::initializer_list<std::uint32_t> modes)
 
 Vpt2Result ComputeVpt2(const HarmonicData& harmonic, const CubicQuarticResult& forceConstants,
                        const Vpt2Options& options) {
+  return detail::GuardAllocation(nullptr, [&]() {
   const std::size_t modeCount = harmonic.vibrationalModeCount;
   const std::size_t dimension = 3 * harmonic.atomCount;
   if (harmonic.atomCount == 0 || modeCount == 0 || harmonic.frequencies.size() != modeCount ||
@@ -1041,6 +1043,7 @@ Vpt2Result ComputeVpt2(const HarmonicData& harmonic, const CubicQuarticResult& f
     }
   }
   return result;
+  });
 }
 
 }  // namespace procrustics

@@ -357,5 +357,89 @@ TEST(Coordinates, DelocalisedBasisIsOrthonormalAndSpansTheMetric) {
   }
 }
 
+TEST(Coordinates, SecondDerivativeRefusesSingularAndMismatchedGeometries) {
+  const Fixture water = Fixtures().front();
+  InternalCoordinates coordinates = Build(water);
+  std::size_t angle = coordinates.PrimitiveCount();
+  std::size_t dihedral = coordinates.PrimitiveCount();
+  for (std::size_t r = 0; r < coordinates.PrimitiveCount(); ++r) {
+    const PrimitiveKind kind = coordinates.Primitives()[r].kind;
+    if (kind == PrimitiveKind::kAngle && angle == coordinates.PrimitiveCount()) {
+      angle = r;
+    }
+    if (kind == PrimitiveKind::kDihedral) {
+      dihedral = r;
+    }
+  }
+  ASSERT_NE(angle, coordinates.PrimitiveCount());
+
+  // The angle primitive was built bent; the caller moves the same three
+  // atoms to a collinear geometry without rebuilding the set.
+  const std::vector<double> linear = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0};
+  std::vector<double> second;
+  std::string message;
+  EXPECT_EQ(coordinates.SecondDerivative(angle, linear, second, message),
+            Status::kInvalidArgument);
+  EXPECT_FALSE(message.empty());
+  EXPECT_TRUE(second.empty());
+  EXPECT_TRUE(coordinates.SecondDerivative(angle, linear).empty());
+
+  // A coincident bonded pair is singular for the bond primitive.
+  std::size_t bond = coordinates.PrimitiveCount();
+  for (std::size_t r = 0; r < coordinates.PrimitiveCount(); ++r) {
+    if (coordinates.Primitives()[r].kind == PrimitiveKind::kBond) {
+      bond = r;
+      break;
+    }
+  }
+  ASSERT_NE(bond, coordinates.PrimitiveCount());
+  std::vector<double> coincident = water.coordinates;
+  const Primitive& bondPrimitive = coordinates.Primitives()[bond];
+  for (std::size_t d = 0; d < 3; ++d) {
+    coincident[3 * bondPrimitive.atoms[1] + d] = coincident[3 * bondPrimitive.atoms[0] + d];
+  }
+  EXPECT_EQ(coordinates.SecondDerivative(bond, coincident, second, message),
+            Status::kInvalidArgument);
+  EXPECT_FALSE(message.empty());
+
+  // A four-atom dihedral becomes singular when its flanking bonds are
+  // collinear with the central bond.
+  const std::vector<Fixture> fixtures = Fixtures();
+  const Fixture* peroxide = nullptr;
+  for (const Fixture& fixture : fixtures) {
+    if (fixture.name == "h2o2") {
+      peroxide = &fixture;
+    }
+  }
+  ASSERT_NE(peroxide, nullptr);
+  InternalCoordinates dihedralSet = Build(*peroxide);
+  for (std::size_t r = 0; r < dihedralSet.PrimitiveCount(); ++r) {
+    if (dihedralSet.Primitives()[r].kind == PrimitiveKind::kDihedral) {
+      dihedral = r;
+      break;
+    }
+  }
+  ASSERT_NE(dihedral, dihedralSet.PrimitiveCount());
+  std::vector<double> collinear(peroxide->coordinates.size(), 0.0);
+  collinear[0] = 0.0;
+  collinear[3] = 1.4;
+  collinear[6] = -0.9;
+  collinear[9] = 2.3;
+  EXPECT_EQ(dihedralSet.SecondDerivative(dihedral, collinear, second, message),
+            Status::kInvalidArgument);
+  EXPECT_FALSE(message.empty());
+
+  EXPECT_EQ(coordinates.SecondDerivative(coordinates.PrimitiveCount(), water.coordinates, second,
+                                         message),
+            Status::kInvalidArgument);
+  const std::vector<double> shortGeometry = {0.0, 0.0, 0.0};
+  EXPECT_EQ(coordinates.SecondDerivative(angle, shortGeometry, second, message),
+            Status::kInvalidArgument);
+  std::vector<double> nonFinite = water.coordinates;
+  nonFinite[0] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(coordinates.SecondDerivative(angle, nonFinite, second, message),
+            Status::kInvalidArgument);
+}
+
 }  // namespace
 }  // namespace procrustics

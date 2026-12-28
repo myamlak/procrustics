@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "allocation_guard.hpp"
+
 namespace procrustics {
 
 namespace {
@@ -233,12 +235,15 @@ ThermochemistryResult ComputeRRHO(const ThermochemistrySpecies& species, double 
 ThermochemistryResult ComputeThermochemistry(const ThermochemistrySpecies& species,
                                              double electronicEnergy,
                                              const ThermochemistryOptions& options) {
+  return detail::GuardAllocation(nullptr, [&]() {
   return ComputeRRHO(species, electronicEnergy, options);
+  });
 }
 
 ThermochemistryResult ComputeThermochemistry(const HarmonicData& harmonic,
                                              double electronicEnergy,
                                              const ThermochemistryOptions& options) {
+  return detail::GuardAllocation(nullptr, [&]() {
   if (harmonic.atomCount == 0 ||
       harmonic.frequenciesHartree.size() != harmonic.vibrationalModeCount ||
       harmonic.imaginary.size() != harmonic.vibrationalModeCount) {
@@ -268,6 +273,7 @@ ThermochemistryResult ComputeThermochemistry(const HarmonicData& harmonic,
   species.principalMoments = harmonic.principalMoments;
   species.frequenciesHartree = harmonic.frequenciesHartree;
   return ComputeRRHO(species, electronicEnergy, options);
+  });
 }
 
 }  // namespace procrustics

@@ -55,8 +55,9 @@ if (result.status != procrustics::Status::kOk) {
 @ref procrustics-core — status, request masks and the `Surface` interface.
 
 @ref procrustics-coordinates — redundant and translation-rotation internal
-coordinates, the Wilson B matrix, the metric, the back-transformation and
-analytic second derivatives.
+coordinates (the default TRIC set follows L.-P. Wang and C. Song, J. Chem.
+Phys. 144, 214108 (2016), doi:10.1063/1.4952956), the Wilson B matrix, the
+metric, the back-transformation and analytic second derivatives.
 
 @ref procrustics-optimizer — `Optimize`: RFO minimisation and transition-state
 searches in TRIC, redundant-internal or Cartesian coordinates, Cartesian
@@ -81,10 +82,11 @@ Cartesian coordinates are in Bohr, atom-major: entry `3*i + d` is direction
 in Hartree/Bohr² (row-major), masses in u, distances in Bohr, angles in radians
 and frequencies in cm⁻¹.
 
-Errors are values: no function throws across the library boundary. Fallible
-calls return a `Status`, or a result struct that carries one, and write an
-explanation into the caller's message; result objects also carry a `Reason`,
-with a stable id from `ReasonId()`.
+Errors are values: no function throws across the library boundary. Allocation
+failures are caught at every public entry point and reported as
+`Status::kAllocationFailure`. Fallible calls return a `Status`, or a result
+struct that carries one, and write an explanation into the caller's message;
+result objects also carry a `Reason`, with a stable id from `ReasonId()`.
 
 ## API groups
 

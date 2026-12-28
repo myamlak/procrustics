@@ -6,7 +6,6 @@
 #include <vector>
 
 #include "procrustics/harmonic.hpp"
-#include "procrustics/optimizer.hpp"
 #include "procrustics/status.hpp"
 
 /// \file

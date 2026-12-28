@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "allocation_guard.hpp"
 #include "symmetric_eigen.hpp"
 
 namespace procrustics {
@@ -92,6 +93,7 @@ std::vector<double> SubspaceHessian(const std::vector<double>& matrix, std::size
 Status ComputeHarmonicData(std::span<const double> coordinates, std::span<const double> masses,
                            std::span<const double> hessian, HarmonicData& data,
                            std::string& message) {
+  return detail::GuardAllocation(&message, [&]() -> Status {
   data = HarmonicData{};
   if (coordinates.size() % 3 != 0 || coordinates.empty() ||
       masses.size() != coordinates.size() / 3) {
@@ -415,12 +417,14 @@ Status ComputeHarmonicData(std::span<const double> coordinates, std::span<const 
         principalMoments[k] > 0.0 ? kWavenumbersPerHartree / (2.0 * principalMoments[k]) : 0.0;
   }
   return Status::kOk;
+  });
 }
 
 Status ComputeCubicQuarticForceConstants(Surface& surface, std::span<const double> coordinates,
                                          const HarmonicData& harmonic,
                                          const CubicQuarticOptions& options,
                                          CubicQuarticResult& result, std::string& message) {
+  return detail::GuardAllocation(&message, [&]() -> Status {
   result = CubicQuarticResult{};
   if (!std::isfinite(options.step) || !(options.step > 0.0)) {
     message = "cubic/quartic force constants: the step must be positive and finite";
@@ -609,6 +613,7 @@ Status ComputeCubicQuarticForceConstants(Surface& surface, std::span<const doubl
     return Status::kSurfaceFailed;
   }
   return Status::kOk;
+  });
 }
 
 }  // namespace procrustics

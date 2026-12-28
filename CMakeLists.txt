@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 # Standalone boundary: no dependencies beyond the standard library, no PCH,
 # no foreign targets, paths or types.
-project(procrustics VERSION 0.15.0 LANGUAGES CXX)
+project(procrustics VERSION 0.16.0 LANGUAGES CXX)
 
 if (CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(PROCRUSTICS_TOP_LEVEL ON)
@@ -113,6 +113,7 @@ if (PROCRUSTICS_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
 
     add_executable(procrustics-tests
+        tests/contract_test.cpp
         tests/coordinates_metric_test.cpp
         tests/coordinates_test.cpp
         tests/coordinates_tric_test.cpp
@@ -135,6 +136,31 @@ if (PROCRUSTICS_BUILD_TESTS)
     if (PROCRUSTICS_LONG_TESTS)
         target_compile_definitions(procrustics-tests PRIVATE PROCRUSTICS_LONG_TESTS=1)
     endif()
+
+    set(_procrustics_header_check_sources)
+    foreach(_header
+            coordinates finite_difference harmonic optimizer root_following status surface
+            thermochemistry vpt2)
+        set(_header_check "${CMAKE_CURRENT_BINARY_DIR}/header_self_containment_${_header}.cpp")
+        file(WRITE "${_header_check}" "#include <procrustics/${_header}.hpp>\n")
+        list(APPEND _procrustics_header_check_sources "${_header_check}")
+    endforeach()
+    add_library(procrustics-header-self-containment OBJECT ${_procrustics_header_check_sources})
+    target_include_directories(procrustics-header-self-containment PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_features(procrustics-header-self-containment PRIVATE cxx_std_23)
+    if (MSVC)
+        target_compile_options(procrustics-header-self-containment PRIVATE /W4)
+        if (PROCRUSTICS_WERROR)
+            target_compile_options(procrustics-header-self-containment PRIVATE /WX)
+        endif()
+    else()
+        target_compile_options(procrustics-header-self-containment PRIVATE -Wall -Wextra)
+        if (PROCRUSTICS_WERROR)
+            target_compile_options(procrustics-header-self-containment PRIVATE -Werror)
+        endif()
+    endif()
+    add_dependencies(procrustics-tests procrustics-header-self-containment)
 
     include(GoogleTest)
     gtest_discover_tests(procrustics-tests)

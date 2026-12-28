@@ -322,7 +322,10 @@ Most users only choose `Coordinates` in `OptimizerOptions`. If you need the
 coordinate layer itself, `procrustics/coordinates.hpp` exposes
 `InternalCoordinates` (redundant or translation-rotation internal coordinates)
 and `ComputeMetric`, including the Wilson B matrix, the metric, the
-back-transformation and analytic second derivatives.
+back-transformation and analytic second derivatives. The default TRIC
+coordinates follow L.-P. Wang and C. Song, "Geometry optimization made simple
+with translation and rotation coordinates", J. Chem. Phys. 144, 214108 (2016),
+doi:10.1063/1.4952956.
 
 ## Units and conventions
 
@@ -339,12 +342,17 @@ back-transformation and analytic second derivatives.
 
 ## Errors and results
 
-The library never throws across its boundary. Fallible calls return a
-`procrustics::Status` (`kOk`, `kInvalidArgument`, `kNotConverged`,
-`kSurfaceFailed`, `kUnsupported`), or a result struct that carries one, and
-write a human-readable explanation into `message`. Optimiser, thermochemistry, VPT2 and root-following results also
-carry a `Reason`; `ReasonId(reason)` returns its stable id and
-`StatusOf(reason)` its status class.
+The library never throws across its boundary. Allocation failures
+(`std::bad_alloc` and `std::length_error`) are caught at every public entry
+point and returned as `Status::kAllocationFailure` with an `"out of memory"`
+message. Fallible calls return a `procrustics::Status` (`kOk`,
+`kInvalidArgument`, `kNotConverged`, `kSurfaceFailed`, `kUnsupported`,
+`kAllocationFailure`), or a result struct that carries one, and write a
+human-readable explanation into `message`. Optimiser, thermochemistry, VPT2 and
+root-following results also carry a `Reason`; `ReasonId(reason)` returns its
+stable id and `StatusOf(reason)` its status class. The value-returning
+coordinate convenience methods return an empty value on allocation failure;
+their Status-carrying overloads report the condition and message.
 
 ## Scope
 

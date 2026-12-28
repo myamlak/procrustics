@@ -1410,6 +1410,9 @@ TEST(MetricRoutes, OvershootingFrozenStepKeepsTheStartGeometry) {
             Status::kOk)
       << newMessage;
   EXPECT_FALSE(report.fellBackToFirstOrder);
+  EXPECT_EQ(report.outcome, BackTransformOutcome::kAcceptedAboveTolerance);
+  EXPECT_GT(report.projectedResidual, 1e-10);
+  EXPECT_LT(report.projectedResidual, 1e-6);
   EXPECT_NEAR(report.projectedResidual, reference.projectedResidual, 1e-9);
   double difference = 0.0;
   for (std::size_t i = 0; i < dimension; ++i) {
@@ -1417,6 +1420,40 @@ TEST(MetricRoutes, OvershootingFrozenStepKeepsTheStartGeometry) {
   }
   EXPECT_LE(difference, 1e-9)
       << "the overshooting frozen step must keep the start as the best point";
+}
+
+TEST(MetricRoutes, TinyStepReportsConvergence) {
+  const MoleculeFixture water = MoleculeFixtures()[0];
+  CoordinateOptions options;
+  InternalCoordinates internals;
+  std::string message;
+  ASSERT_EQ(InternalCoordinates::Create(water.atomicNumbers, water.coordinates, options,
+                                        internals, message),
+            Status::kOk)
+      << message;
+  const InternalMetric startMetric =
+      MetricFor(internals, water.coordinates, MetricRoute::kG, "tiny_step");
+  ASSERT_GT(startMetric.activeCount, 0U);
+  const std::size_t n = internals.PrimitiveCount();
+  std::vector<double> step(n, 0.0);
+  for (std::size_t r = 0; r < n; ++r) {
+    step[r] = startMetric.delocalised[r * startMetric.activeCount] * 1e-12;
+  }
+  BackTransformReport report;
+  std::vector<double> out;
+  InternalMetric outMetric;
+  ASSERT_EQ(internals.BackTransform(water.coordinates, step, startMetric, report, out,
+                                    outMetric, message),
+            Status::kOk)
+      << message;
+  EXPECT_EQ(report.outcome, BackTransformOutcome::kConverged);
+  EXPECT_FALSE(report.fellBackToFirstOrder);
+  EXPECT_LE(report.projectedResidual, 1e-10);
+  double difference = 0.0;
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    difference = std::max(difference, std::abs(out[i] - water.coordinates[i]));
+  }
+  EXPECT_LE(difference, 1e-9);
 }
 
 TEST(MetricRoutes, BackTransformReportCarriesTheNearCutFlag) {

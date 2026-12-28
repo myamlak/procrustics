@@ -22,15 +22,19 @@ namespace procrustics {
 /// \ingroup procrustics-optimizer
 enum class Coordinates : std::uint8_t {
   /// Translation-rotation internal coordinates, the default: per-fragment
-  /// rigid-body coordinates on top of the valence primitives.
+  /// rigid-body coordinates on top of the valence primitives. See L.-P. Wang
+  /// and C. Song, "Geometry optimization made simple with translation and
+  /// rotation coordinates", J. Chem. Phys. 144, 214108 (2016),
+  /// doi:10.1063/1.4952956.
   kTric = 0,
   /// Delocalised redundant internal coordinates with inter-fragment bonds:
   /// kept as the control arm and for continuity.
   kRedundantInternal = 1,
   /// Cartesian steps with the rigid-body motions projected out.
   kCartesian = 2,
-  /// Cartesian L-BFGS: the two-loop recursion with the Liu-Nocedal scaling,
-  /// an Armijo line search with cubic backtracking, and frozen atoms masked.
+  /// Cartesian L-BFGS: the two-loop recursion with the Liu-Nocedal scaling
+  /// (D. C. Liu and J. Nocedal, Math. Program. 45, 503 (1989)), an Armijo
+  /// line search with cubic backtracking, and frozen atoms masked.
   kCartesianLbfgs = 3,
 };
 
@@ -49,8 +53,8 @@ enum class Target : std::uint8_t {
 /// A convergence profile name. The bars themselves are CriteriaFor's.
 /// \ingroup procrustics-optimizer
 enum class Profile : std::uint8_t {
-  kLoose = 0, ///< Gaussian's loose set; its |dE| bar is 2.5e-5 (Gaussian's set has none).
-  kDefault = 1, ///< The Gaussian-default bars.
+  kLoose = 0, ///< Gaussian's loose force and step bars; |dE| 2.5e-5 is library-added.
+  kDefault = 1, ///< Gaussian's default force and step bars; |dE| 1e-6 is library-added.
   kTight = 2, ///< The library's default: an optimisation is nearly always followed by a frequency run.
   kVeryTight = 3, ///< The tightest of the named sets.
   kCustom = 4, ///< Read from OptimizerOptions::custom; never valid as a bare name.
@@ -81,6 +85,10 @@ struct Criteria {
 /// | kTight | 1.5e-5 | 1.0e-5 | 6.0e-5 | 4.0e-5 | 1e-8 |
 /// | kVeryTight | 2.0e-6 | 1.0e-6 | 6.0e-6 | 4.0e-6 | 1e-10 |
 ///
+/// The |dE| column is a library addition for every profile; Gaussian's named
+/// sets carry no energy-change bar. The loose RMS values are rounded to the
+/// displayed digits.
+///
 /// \param profile The profile; kCustom returns zero bars, because the caller's
 /// bars live in OptimizerOptions::custom and never in a name.
 /// \returns The bars.
@@ -101,8 +109,10 @@ enum class Invariance : std::uint8_t {
 /// Which model Hessian a minimisation starts from.
 /// \ingroup procrustics-optimizer
 enum class ModelHessianKind : std::uint8_t {
-  kLindh = 0, ///< The Lindh 1995 model rows over the primitive set; in
-              ///< Cartesian steps the Cartesian-primitive constant, 0.05.
+  kLindh = 0, ///< The Lindh model rows over the primitive set (R. Lindh,
+              ///< A. Bernhardsson, G. Karlstrom and P.-A. Malmqvist, Chem. Phys.
+              ///< Lett. 241, 423 (1995)); in Cartesian steps the
+              ///< Cartesian-primitive constant, 0.05.
   kUnit = 1, ///< The kind-free model: bond 0.5, angle and linear bend 0.2,
              ///< dihedral 0.1, Cartesian and rigid-body coordinates 1.0.
 };
@@ -110,10 +120,10 @@ enum class ModelHessianKind : std::uint8_t {
 /// Which preconditioner the L-BFGS path applies to its directions.
 /// \ingroup procrustics-optimizer
 enum class LbfgsPreconditioner : std::uint8_t {
-  /// The identity with the Liu-Nocedal scaling, the default.
+  /// The identity with the Liu-Nocedal scaling (D. C. Liu and J. Nocedal,
+  /// Math. Program. 45, 503 (1989)), the default.
   kNone = 0,
-  /// The Lindh Cartesian model Hessian plus 1e-4 I, opt-in: measured slower
-  /// than the identity on water clusters.
+  /// The Lindh Cartesian model Hessian plus 1e-4 I, opt-in.
   kLindh = 1,
 };
 
@@ -135,7 +145,8 @@ enum class ConstraintKind : std::uint8_t {
 struct Constraint {
   /// What kind of constraint this is.
   ConstraintKind kind = ConstraintKind::kDistance;
-  /// The atoms it involves: one for kFrozenAtom, two, three or four by kind.
+  /// The atoms it involves: one for kFrozenAtom, two, three or four by kind;
+  /// unused trailing entries are zero and atom index 0 is valid.
   std::array<std::uint32_t, 4> atoms{};
   /// The target, in Bohr or radians; ignored for kFrozenAtom, whose target is
   /// the start position.
@@ -156,56 +167,6 @@ struct SymmetryOperation {
   /// Atom permutation: R x_i = x_{permutation[i]} at the symmetric geometry.
   std::vector<std::uint32_t> permutation;
 };
-
-/// The failure reason: the coarse Status class, a Reason and a stable id.
-///
-/// Values are never renumbered or reused; new ones are appended. The id is
-/// `procrustics.v\<major>.\<area>.\<name>` and is never renamed within a major
-/// version. kReasonTableVersion pins the table: a change fails the table test
-/// unless the version is bumped in the same change.
-/// \ingroup procrustics-optimizer
-enum class Reason : std::uint16_t {
-  kNone = 0, ///< Converged; no failure.
-  kStepLimit = 1, ///< The iteration budget was spent.
-  kTrustCollapse = 2, ///< Three consecutive rejected steps that reached the trust radius,
-                      ///< with the radius at its floor and a consistent gradient.
-  kGradientInconsistent = 3, ///< The gradient disagrees with a central difference of the energy.
-  kSurfaceNotConverged = 4, ///< The surface did not converge at successive trial points.
-  kSurfaceError = 5, ///< The surface failed, or did not produce what it promised.
-  kStartNotConverged = 6, ///< The surface did not converge at the start geometry.
-  kConstraintDependent = 7, ///< The constraint set is linearly dependent.
-  kConstraintInfeasible = 8, ///< The constraints cannot be met from this geometry.
-  kConstraintDegenerate = 9, ///< A constraint is undefined at this geometry.
-  kSymmetryInconsistent = 10, ///< The caller's operations and the geometry disagree.
-  kNonInvariantInternals = 11, ///< Internal coordinates were asked for on a non-invariant surface.
-  kTransitionStateUnsupported = 12, ///< Reserved for numbering stability; never emitted
-                                    ///< (the transition-state search is served).
-  kConstraintsUnsupported = 13, ///< Constraints were passed to a path that does not serve them.
-  kInvalidInput = 14, ///< Sizes, atoms or options are inconsistent.
-  kInvalidStart = 15, ///< The start point cannot support the search (no curvature to follow).
-  kEigenFailure = 16, ///< A step's eigen-decomposition did not converge on finite inputs.
-  kThermoImaginaryMode = 17, ///< Thermochemistry was asked for a geometry with an imaginary mode.
-  kVpt2NotMinimum = 18, ///< VPT2 was asked for a geometry with an imaginary mode.
-  kVpt2DegenerateModes = 19, ///< VPT2 was asked for degenerate vibrational modes.
-  kRootLost = 20, ///< Root following found no candidate above the overlap threshold.
-};
-
-/// The stable id of a reason: procrustics.v1.\<area>.\<name>, or an empty string
-/// for kNone.
-/// \param reason The reason.
-/// \returns The id; never null.
-/// \ingroup procrustics-optimizer
-[[nodiscard]] const char* ReasonId(Reason reason) noexcept;
-
-/// The table version the ids belong to.
-/// \ingroup procrustics-optimizer
-inline constexpr std::uint32_t kReasonTableVersion = 4;
-
-/// The Status class a reason reports.
-/// \param reason The reason.
-/// \returns The coarse status.
-/// \ingroup procrustics-optimizer
-[[nodiscard]] Status StatusOf(Reason reason) noexcept;
 
 /// The two-energy directional check's numbers, filled on the failure path.
 /// \ingroup procrustics-optimizer
@@ -443,7 +404,10 @@ struct OptimizerOptions {
 /// the retry floor is reached.
 /// \param start The start geometry, 3N Cartesian coordinates in Bohr, in the
 /// caller's atom order.
-/// \param atomicNumbers One atomic number per atom, at least one.
+/// \param atomicNumbers One atomic number per atom. An empty span is accepted
+/// only with a non-empty OptimizerOptions::bonds and a start geometry whose
+/// length is a multiple of three; the bond list then carries the connectivity
+/// and the unit model Hessian is used.
 /// \param options The step controls.
 /// \returns The result: the status, the reason, the final geometry, the
 /// energy and the full trajectory.
