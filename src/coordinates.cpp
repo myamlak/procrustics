@@ -752,7 +752,10 @@ void AddPrimitiveDerivative(const Primitive& primitive, std::span<const double> 
       return;
     }
     case PrimitiveKind::kDihedral: {
-      // A. Blondel and M. Karplus, J. Comput. Chem. 17, 1132 (1996).
+      // A. Blondel and M. Karplus, "New formulation for derivatives of torsion angles and
+      // improper torsion angles in molecular mechanics: Elimination of singularities",
+      // J. Comput. Chem. 17, 1132-1141 (1996),
+      // doi:10.1002/(SICI)1096-987X(19960715)17:9<1132::AID-JCC5>3.0.CO;2-T.
       const Vec3 r1 = AtomPosition(coordinates, atoms[0]);
       const Vec3 r2 = AtomPosition(coordinates, atoms[1]);
       const Vec3 r3 = AtomPosition(coordinates, atoms[2]);

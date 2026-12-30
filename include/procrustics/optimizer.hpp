@@ -33,8 +33,10 @@ enum class Coordinates : std::uint8_t {
   /// Cartesian steps with the rigid-body motions projected out.
   kCartesian = 2,
   /// Cartesian L-BFGS: the two-loop recursion with the Liu-Nocedal scaling
-  /// (D. C. Liu and J. Nocedal, Math. Program. 45, 503 (1989)), an Armijo
-  /// line search with cubic backtracking, and frozen atoms masked.
+  /// (D. C. Liu and J. Nocedal, "On the limited memory BFGS method for large
+  /// scale optimization", Math. Program. 45, 503-528 (1989),
+  /// doi:10.1007/BF01589116), an Armijo line search with cubic backtracking,
+  /// and frozen atoms masked.
   kCartesianLbfgs = 3,
 };
 
@@ -110,8 +112,10 @@ enum class Invariance : std::uint8_t {
 /// \ingroup procrustics-optimizer
 enum class ModelHessianKind : std::uint8_t {
   kLindh = 0, ///< The Lindh model rows over the primitive set (R. Lindh,
-              ///< A. Bernhardsson, G. Karlstrom and P.-A. Malmqvist, Chem. Phys.
-              ///< Lett. 241, 423 (1995)); in Cartesian steps the
+              ///< A. Bernhardsson, G. Karlström and P.-A. Malmqvist, "On the
+              ///< use of a Hessian model function in molecular geometry
+              ///< optimizations", Chem. Phys. Lett. 241, 423-428 (1995),
+              ///< doi:10.1016/0009-2614(95)00646-L); in Cartesian steps the
               ///< Cartesian-primitive constant, 0.05.
   kUnit = 1, ///< The kind-free model: bond 0.5, angle and linear bend 0.2,
              ///< dihedral 0.1, Cartesian and rigid-body coordinates 1.0.
@@ -121,7 +125,8 @@ enum class ModelHessianKind : std::uint8_t {
 /// \ingroup procrustics-optimizer
 enum class LbfgsPreconditioner : std::uint8_t {
   /// The identity with the Liu-Nocedal scaling (D. C. Liu and J. Nocedal,
-  /// Math. Program. 45, 503 (1989)), the default.
+  /// "On the limited memory BFGS method for large scale optimization",
+  /// Math. Program. 45, 503-528 (1989), doi:10.1007/BF01589116), the default.
   kNone = 0,
   /// The Lindh Cartesian model Hessian plus 1e-4 I, opt-in.
   kLindh = 1,
@@ -189,7 +194,9 @@ struct Notes {
   std::uint32_t gradientOnlySteps = 0; ///< Steps judged below the energy-noise floor.
   std::uint32_t hessianRefusals = 0; ///< Hessian requests the surface refused by name.
   std::uint32_t coordinateRebuilds = 0; ///< Coordinate-set rebuilds.
-  std::uint32_t symmetryCorrectionsAbove1e6 = 0; ///< Steps a symmetry projection moved above 1e-6.
+  /// Steps whose symmetry projection moved the step above 1e-6 Bohr. The field
+  /// name spells the exponent without its minus sign.
+  std::uint32_t symmetryCorrectionsAbove1e6 = 0;
 };
 
 /// One row per point the optimiser evaluated and stepped from.
@@ -359,7 +366,9 @@ struct OptimizerOptions {
 ///
 /// Restricted-step rational function optimisation (RFO) with BFGS updates in
 /// delocalised redundant internal coordinates by default, and the same step
-/// with the rigid-body motions projected out in Cartesian coordinates. On
+/// with the rigid-body motions projected out in Cartesian coordinates. The RFO
+/// step follows J. Baker, "An algorithm for the location of transition
+/// states", J. Comput. Chem. 7, 385-395 (1986), doi:10.1002/jcc.540070402. On
 /// request, Cartesian L-BFGS runs instead: the two-loop recursion with memory
 /// m, the Liu-Nocedal scaling and an Armijo line search with cubic
 /// backtracking. The convergence test is on the projected Cartesian gradient
@@ -408,7 +417,10 @@ struct OptimizerOptions {
 /// only with a non-empty OptimizerOptions::bonds and a start geometry whose
 /// length is a multiple of three; the bond list then carries the connectivity
 /// and the unit model Hessian is used.
-/// \param options The step controls.
+/// \param options The step controls. Atom indices in options.bonds,
+/// options.constraints and options.symmetry.permutation are zero-based
+/// positions in the caller's atom order, stored as 32-bit unsigned integers;
+/// internal coordinate records use std::size_t for the same positions.
 /// \returns The result: the status, the reason, the final geometry, the
 /// energy and the full trajectory.
 /// \ingroup procrustics-optimizer

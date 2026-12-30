@@ -424,10 +424,12 @@ HessianEigen Decompose(const std::vector<double>& hessian, std::size_t n) {
   return out;
 }
 
-/// The partitioned RFO step for a first-order saddle (Baker 1986): the
-/// followed mode is maximised with lambda_p = (b + sqrt(b^2 + 4 F^2)) / 2,
-/// the remaining block is minimised with its own RFO shift, and the step is
-/// scaled to the trust radius when it exceeds it.
+/// The partitioned RFO step for a first-order saddle (J. Baker, "An algorithm
+/// for the location of transition states", J. Comput. Chem. 7, 385-395 (1986),
+/// doi:10.1002/jcc.540070402): the followed mode is maximised with
+/// lambda_p = (b + sqrt(b^2 + 4 F^2)) / 2, the remaining block is minimised
+/// with its own RFO shift, and the step is scaled to the trust radius when it
+/// exceeds it.
 ///
 /// The scaling follows the reference prototype: the whole step is scaled
 /// radially, without the RFO eigenvector's own normalisation factor, which is

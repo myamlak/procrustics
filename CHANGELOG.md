@@ -2,6 +2,15 @@
 
 All notable changes to `procrustics` are recorded here.
 
+## [Unreleased]
+
+### Changed
+
+- Document the minimum compiler versions and the atom-index convention, and
+  complete the citations for the RFO, Lindh and Blondel-Karplus algorithms.
+- Clarify that geomeTRIC's Non-AI condition attaches to the generated test
+  oracle tables, and move the Doxygen pin to 1.19.0 for the search fix.
+
 ## [0.16.0] - 2026-12-28
 
 ### Added

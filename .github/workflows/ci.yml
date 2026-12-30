@@ -32,7 +32,7 @@ concurrency:
 # free assumption - never add one here.
 #
 # Tool and action versions are pinned: checkout v7.0.1, msvc-dev-cmd v1.13.0,
-# Doxygen 1.18.0 (the release the Doxyfile's gate was measured against),
+# Doxygen 1.19.0 (includes the client-side search fix from 1.18.0),
 # llvm.sh 21.
 
 jobs:
@@ -171,11 +171,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Install Doxygen 1.18.0 (pinned release)
+      - name: Install Doxygen 1.19.0 (pinned release)
         run: |
-          curl -L -sS -o /tmp/doxygen.tar.gz https://github.com/doxygen/doxygen/releases/download/Release_1_18_0/doxygen-1.18.0.linux.bin.tar.gz
+          curl -L -sS -o /tmp/doxygen.tar.gz https://github.com/doxygen/doxygen/releases/download/Release_1_19_0/doxygen-1.19.0.linux.bin.tar.gz
           tar -xzf /tmp/doxygen.tar.gz -C /tmp
-          echo "$(dirname "$(find /tmp/doxygen-1.18.0 -name doxygen -type f | head -1)")" >> "$GITHUB_PATH"
+          echo "$(dirname "$(find /tmp/doxygen-1.19.0 -name doxygen -type f | head -1)")" >> "$GITHUB_PATH"
       - name: Configure (tests off - this job's subject is the docs gate)
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPROCRUSTICS_BUILD_TESTS=OFF
       - name: Assert the gate is wired (Doxygen found at configure time)
