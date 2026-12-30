@@ -2,7 +2,7 @@ name: docs
 
 # Publishes the Doxygen API reference to GitHub Pages on each release tag.
 #
-# The same tags-only trigger, pinned Doxygen 1.18.0 release, upload-then-deploy
+# The same tags-only trigger, pinned Doxygen 1.19.0 release, upload-then-deploy
 # split and Pages-availability gate as the sibling public repositories' docs
 # workflows. Two repository settings live outside this file, and a tag push
 # publishes nothing until both hold:
@@ -47,11 +47,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Install Doxygen 1.18.0 (pinned release)
+      - name: Install Doxygen 1.19.0 (pinned release)
         run: |
-          curl -L -sS -o /tmp/doxygen.tar.gz https://github.com/doxygen/doxygen/releases/download/Release_1_18_0/doxygen-1.18.0.linux.bin.tar.gz
+          curl -L -sS -o /tmp/doxygen.tar.gz https://github.com/doxygen/doxygen/releases/download/Release_1_19_0/doxygen-1.19.0.linux.bin.tar.gz
           tar -xzf /tmp/doxygen.tar.gz -C /tmp
-          echo "$(dirname "$(find /tmp/doxygen-1.18.0 -name doxygen -type f | head -1)")" >> "$GITHUB_PATH"
+          echo "$(dirname "$(find /tmp/doxygen-1.19.0 -name doxygen -type f | head -1)")" >> "$GITHUB_PATH"
       # The same configure + target the ci.yml docs leg runs, deliberately: the
       # artifact this workflow publishes is the artifact that leg gates.
       - name: Configure

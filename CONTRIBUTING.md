@@ -41,7 +41,8 @@ about basis sets, density matrices, wavefunctions or self-consistent fields.
 
 ## Build and test
 
-Requirements: CMake 3.25 or newer, and a C++23 compiler (MSVC, GCC, or Clang).
+Requirements: CMake 3.25 or newer, and a C++23 compiler: GCC 12+, Clang 16+
+(or Apple Clang 15+), or MSVC 19.33+ (Visual Studio 2022 17.3+).
 No vcpkg, no submodules. The test suite fetches GoogleTest 1.17.0 through
 CMake's FetchContent, so the first configure needs network access.
 

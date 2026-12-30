@@ -10,7 +10,8 @@ library, and no knowledge of basis sets, wavefunctions or SCF programs.
 
 ## Getting started
 
-Requirements: CMake 3.25 or newer and a C++23 compiler (MSVC, GCC or Clang).
+Requirements: CMake 3.25 or newer and a C++23 compiler: GCC 12+, Clang 16+
+(or Apple Clang 15+), or MSVC 19.33+ (Visual Studio 2022 17.3+).
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

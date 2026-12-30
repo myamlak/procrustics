@@ -27,7 +27,8 @@ Full API reference: <https://myamlak.github.io/procrustics/>.
 
 ## Requirements and build
 
-You need CMake 3.25 or newer and a C++23 compiler (MSVC, GCC or Clang).
+You need CMake 3.25 or newer and a C++23 compiler: GCC 12+, Clang 16+ (or
+Apple Clang 15+), or MSVC 19.33+ (Visual Studio 2022 17.3+).
 
 ```sh
 git clone https://github.com/myamlak/procrustics.git
@@ -339,6 +340,13 @@ doi:10.1063/1.4952956.
 | Distances | Bohr |
 | Angles | radians |
 | Frequencies | cm⁻¹ (signed; negative means imaginary) |
+
+Atom indices are zero-based positions in the caller's atom order.
+`Constraint::atoms`, `OptimizerOptions::bonds` and
+`SymmetryOperation::permutation` store them as 32-bit unsigned integers;
+`Optimize`'s `atomicNumbers` holds one signed atomic number per atom, not an
+index, and the internal coordinate records use `std::size_t` for the same
+positions.
 
 ## Errors and results
 
